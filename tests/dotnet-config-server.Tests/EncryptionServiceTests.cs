@@ -363,4 +363,122 @@ public sealed class EncryptionServiceTests
 
         act.Should().Throw<ArgumentException>();
     }
+
+    /// <summary>
+    /// Tests that decrypting a truncated or corrupted ciphertext throws an <see cref="EncryptionException"/>.
+    /// Verifies that the service properly handles malformed ciphertext instead of returning garbage.
+    /// </summary>
+    [Fact]
+    public void Decrypt_CorruptedOrTruncatedCipherText_ThrowsEncryptionException()
+    {
+        var key = CreateValidKey();
+        var plainText = "secret-value-to-encrypt";
+        var cipherText = _sut.Encrypt(plainText, key);
+
+        // Truncate the ciphertext (remove last 10 chars from base64 payload)
+        var truncatedCipherText = cipherText[..^10];
+
+        var act = () => _sut.Decrypt(truncatedCipherText, key);
+
+        act.Should().Throw<EncryptionException>();
+    }
+
+    /// <summary>
+    /// Tests that decrypting a ciphertext with an invalid base64 payload throws an <see cref="EncryptionException"/>.
+    /// Verifies that the service properly handles non-base64 data in the payload.
+    /// </summary>
+    [Fact]
+    public void Decrypt_InvalidBase64Payload_ThrowsEncryptionException()
+    {
+        var key = CreateValidKey();
+        var invalidCipherText = $"v{AppConstants.Encryption.CurrentCiphertextVersion}:{key.KeyId}:not-valid-base64!!!";
+
+        var act = () => _sut.Decrypt(invalidCipherText, key);
+
+        act.Should().Throw<EncryptionException>();
+    }
+
+    /// <summary>
+    /// Tests that data encrypted with an old key version remains decryptable after key rotation.
+    /// Verifies the key rotation flow: old key is marked as rotated but stays active,
+    /// and <see cref="DecryptAsync"/> falls back to all active keys including the rotated one.
+    /// </summary>
+    [Fact]
+    public async Task DecryptAsync_AfterKeyRotation_OldCipherTextStillDecryptsViaFallback()
+    {
+        var configId = Guid.NewGuid();
+        var oldKey = CreateValidKey();
+        oldKey.KeyId = "old-key-id";
+        oldKey.IsPrimary = true;
+
+        var newKey = CreateValidKey();
+        newKey.KeyId = "new-key-id";
+        newKey.IsPrimary = true;
+
+        // Setup: old key exists and is primary initially
+        _keyRepositoryMock
+            .Setup(r => r.GetPrimaryKeyByConfigurationAsync(configId))
+            .ReturnsAsync(oldKey);
+
+        // Encrypt with old key
+        var plainText = "configuration-secret-value";
+        var cipherText = _sut.Encrypt(plainText, oldKey);
+
+        // Simulate key rotation: old key is no longer primary, new key is primary
+        oldKey.IsPrimary = false; // MarkAsRotated sets this
+        oldKey.RotatedBy = "admin";
+        oldKey.RotatedAt = DateTime.UtcNow;
+
+        _keyRepositoryMock
+            .Setup(r => r.GetPrimaryKeyByConfigurationAsync(configId))
+            .ReturnsAsync(newKey);
+
+        // Both keys are active (old key not deactivated yet)
+        _keyRepositoryMock
+            .Setup(r => r.GetActiveKeysByConfigurationAsync(configId))
+            .ReturnsAsync(new List<EncryptionKey> { oldKey, newKey });
+
+        // DecryptAsync should try new key first (primary), fail, then fall back to old key and succeed
+        var decrypted = await _sut.DecryptAsync(cipherText, configId);
+
+        decrypted.Should().Be(plainText);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="DecryptAsync"/> correctly uses the embedded key ID from the ciphertext
+    /// when it matches an active key in the repository, even if that key is no longer primary.
+    /// </summary>
+    [Fact]
+    public async Task DecryptAsync_WithEmbeddedKeyId_UsesTaggedKeyDirectly()
+    {
+        var configId = Guid.NewGuid();
+        var taggedKey = CreateValidKey();
+        taggedKey.KeyId = "tagged-key-id";
+        taggedKey.IsPrimary = false; // Not primary, but active
+        taggedKey.IsActive = true;
+
+        var primaryKey = CreateValidKey();
+        primaryKey.KeyId = "primary-key-id";
+        primaryKey.IsPrimary = true;
+
+        // Encrypt with tagged key (produces ciphertext with embedded key ID)
+        var plainText = "tagged-secret";
+        var cipherText = _sut.Encrypt(plainText, taggedKey);
+
+        // Repository returns tagged key when queried by KeyId
+        _keyRepositoryMock
+            .Setup(r => r.GetByKeyIdAsync("tagged-key-id"))
+            .ReturnsAsync(taggedKey);
+
+        // Primary key is different
+        _keyRepositoryMock
+            .Setup(r => r.GetPrimaryKeyByConfigurationAsync(configId))
+            .ReturnsAsync(primaryKey);
+
+        // DecryptAsync should use the embedded key ID directly
+        var decrypted = await _sut.DecryptAsync(cipherText, configId);
+
+        decrypted.Should().Be(plainText);
+        _keyRepositoryMock.Verify(r => r.GetByKeyIdAsync("tagged-key-id"), Times.Once);
+    }
 }
