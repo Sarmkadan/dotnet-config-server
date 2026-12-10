@@ -80,7 +80,8 @@ Adapts a synchronous sequence for the streaming methods. It yields each item and
 #### `public static string ExportAsCsv(IEnumerable<Configuration> configurations)`
 Returns a header row (`Id,ApplicationId,Name,Description,Environment,IsActive,IsEncrypted,CreatedAt,CreatedBy`) followed by one row per configuration. Null `Description` becomes an empty field. `CreatedAt` is written in round-trip (`O`) format.
 
-- **Escaping**: A field is wrapped in double quotes when it contains a comma, a double quote, or a line feed. Embedded quotes are doubled. Carriage returns are not quoted, so this is a subset of RFC 4180.
+- **Escaping**: A field is wrapped in double quotes when it contains a comma, a double quote, a line feed, or a carriage return. Embedded quotes are doubled.
+- **Formula neutralisation**: A field whose first character is `=`, `@`, tab, or CR, or `+` or `-` unless the whole value is a plain number (for example `-5`), gets a single quote prefixed and is always quoted. Spreadsheets then show it as text instead of running it as a formula (OWASP CSV injection guidance). Example: `=HYPERLINK("http://evil","x")` is written as `"'=HYPERLINK(""http://evil"",""x"")"`. Excel may display the leading quote. `ConfigurationImportService.ImportFromCsvAsync` does not strip it, so a neutralised value imports with the quote included. Plain values round-trip unchanged.
 - **Throws**: `ArgumentNullException` if `configurations` is null.
 
 ---

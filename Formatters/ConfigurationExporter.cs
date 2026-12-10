@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -21,6 +22,9 @@ public sealed class ConfigurationExporter
 {
     private const string EnvNestingSeparator = ":";
     private const string EnvFlatSeparator = "__";
+
+    // Characters that force a CSV field to be quoted (RFC 4180 separators, quotes and line breaks)
+    private static readonly char[] CsvQuotingCharacters = [',', '"', '\n', '\r'];
 
     // Characters that make an unquoted .env value ambiguous (whitespace, quotes, escapes, comments, interpolation)
     private static readonly char[] EnvQuotingCharacters = [' ', '\t', '\r', '\n', '"', '\'', '\\', '#', '$', '`'];
@@ -421,17 +425,44 @@ public sealed class ConfigurationExporter
     // ------------------------------------------------------------------------
     // Helper methods – escaping
     // ------------------------------------------------------------------------
+    /// <summary>
+    /// Quotes a CSV field when needed (RFC 4180) and neutralises spreadsheet formula injection.
+    /// A value whose first character is <c>=</c>, <c>@</c>, tab or CR, or <c>+</c>/<c>-</c> unless the
+    /// whole value is a plain number, gets a leading single quote and is always quoted, so Excel
+    /// and similar tools read it as text rather than a formula.
+    /// </summary>
     private static string EscapeCsvValue(string value)
     {
         if (string.IsNullOrEmpty(value))
             return string.Empty;
 
-        if (value.Contains(",") || value.Contains("\"") || value.Contains("\n"))
+        bool isFormulaTrigger = IsCsvFormulaTrigger(value);
+        var text = isFormulaTrigger ? "'" + value : value;
+
+        if (isFormulaTrigger || text.IndexOfAny(CsvQuotingCharacters) >= 0)
         {
-            return "\"" + value.Replace("\"", "\"\"") + "\"";
+            return "\"" + text.Replace("\"", "\"\"") + "\"";
         }
 
-        return value;
+        return text;
+    }
+
+    private static bool IsCsvFormulaTrigger(string value)
+    {
+        switch (value[0])
+        {
+            case '=':
+            case '@':
+            case '\t':
+            case '\r':
+                return true;
+            case '+':
+            case '-':
+                // A plain number such as "-5" cannot carry a formula, so it is left unchanged.
+                return !decimal.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
+            default:
+                return false;
+        }
     }
 
     private static string EscapeEnvValue(string? value)

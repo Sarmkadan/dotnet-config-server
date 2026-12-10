@@ -675,4 +675,95 @@ public sealed class ConfigurationExporterTests
         result.Should().Contain("Config:With:Colons");
         result.Should().Contain("hash");
     }
+
+    /// <summary>
+    /// Verifies that a value starting with '=' is prefixed with a single quote and quoted, so a
+    /// spreadsheet reads the HYPERLINK formula as text instead of executing it.
+    /// </summary>
+    [Fact]
+    public void ExportKeysAsCsv_ValueStartingWithEquals_IsNeutralisedAndQuoted()
+    {
+        // Arrange
+        var keys = new[]
+        {
+            new ConfigurationKey
+            {
+                Id = Guid.Parse("33333333-3333-3333-3333-333333333333"),
+                ConfigurationId = Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                Key = "Link",
+                Value = "=HYPERLINK(\"http://evil\",\"x\")",
+                Description = null,
+                IsEncrypted = false,
+                IsActive = true,
+                CreatedAt = new DateTime(2024, 1, 1, 12, 0, 0, DateTimeKind.Utc)
+            }
+        };
+
+        // Act
+        var result = ConfigurationExporter.ExportKeysAsCsv(keys);
+
+        // Assert
+        result.Should().Contain(",Link,\"'=HYPERLINK(\"\"http://evil\"\",\"\"x\"\")\",,False,True,");
+    }
+
+    /// <summary>
+    /// Verifies that a value containing a carriage return is enclosed in double quotes, so the
+    /// bare CR does not terminate the CSV row early.
+    /// </summary>
+    [Fact]
+    public void ExportKeysAsCsv_ValueContainingCarriageReturn_IsQuoted()
+    {
+        // Arrange
+        var keys = new[]
+        {
+            new ConfigurationKey
+            {
+                Id = Guid.Parse("33333333-3333-3333-3333-333333333333"),
+                ConfigurationId = Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                Key = "Multiline",
+                Value = "line1\rline2",
+                Description = null,
+                IsEncrypted = false,
+                IsActive = true,
+                CreatedAt = new DateTime(2024, 1, 1, 12, 0, 0, DateTimeKind.Utc)
+            }
+        };
+
+        // Act
+        var result = ConfigurationExporter.ExportKeysAsCsv(keys);
+
+        // Assert
+        result.Should().Contain(",Multiline,\"line1\rline2\",,False,True,");
+    }
+
+    /// <summary>
+    /// Verifies that a negative number ("-5") is exported unchanged and unquoted. A plain number
+    /// cannot carry a formula, so it is not prefixed with a single quote.
+    /// </summary>
+    [Fact]
+    public void ExportKeysAsCsv_NegativeNumber_IsNotNeutralised()
+    {
+        // Arrange
+        var keys = new[]
+        {
+            new ConfigurationKey
+            {
+                Id = Guid.Parse("33333333-3333-3333-3333-333333333333"),
+                ConfigurationId = Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                Key = "Retries",
+                Value = "-5",
+                Description = null,
+                IsEncrypted = false,
+                IsActive = true,
+                CreatedAt = new DateTime(2024, 1, 1, 12, 0, 0, DateTimeKind.Utc)
+            }
+        };
+
+        // Act
+        var result = ConfigurationExporter.ExportKeysAsCsv(keys);
+
+        // Assert
+        result.Should().Contain(",Retries,-5,,False,True,");
+        result.Should().NotContain("'-5");
+    }
 }
