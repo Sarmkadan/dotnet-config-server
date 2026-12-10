@@ -14,10 +14,16 @@ namespace DotnetConfigServer.Middleware.RateLimiting;
 /// per application instance - behind a load balancer with N instances the
 /// effective limit is N * configured value. Use
 /// <see cref="DistributedRateLimitStore"/> when running more than one instance.
+/// Counters whose window expired more than one window ago are evicted by a
+/// periodic sweep, so memory is bounded by the number of recently active clients
+/// rather than by every key ever seen.
 /// </summary>
 public sealed class InMemoryRateLimitStore : IRateLimitStore
 {
+    private const int SweepEveryNCalls = 1024;
+
     private readonly ConcurrentDictionary<string, FixedWindowCounter> _counters = new();
+    private long _evaluations;
 
     /// <summary>
     /// Registers one request attempt for <paramref name="clientKey"/> against an
@@ -36,9 +42,38 @@ public sealed class InMemoryRateLimitStore : IRateLimitStore
         if (limit <= 0)
             throw new ArgumentException("Limit must be a positive number.", nameof(limit));
 
-        var counter = _counters.GetOrAdd(clientKey, _ => new FixedWindowCounter());
-        var decision = counter.RegisterAttempt(limit, window);
-        return Task.FromResult(decision);
+        RateLimitDecision? decision = null;
+        while (decision is null)
+        {
+            var counter = _counters.GetOrAdd(clientKey, _ => new FixedWindowCounter());
+            decision = counter.RegisterAttempt(limit, window);
+
+            // The sweep retired this counter after we looked it up. Remove that instance
+            // (only if it is still the mapped one) so the next lookup creates a fresh counter.
+            if (decision is null)
+                _counters.TryRemove(new KeyValuePair<string, FixedWindowCounter>(clientKey, counter));
+        }
+
+        if (Interlocked.Increment(ref _evaluations) % SweepEveryNCalls == 0)
+            Sweep(window);
+
+        return Task.FromResult(decision.Value);
+    }
+
+    /// <summary>
+    /// Removes counters whose window ended more than one <paramref name="window"/> ago.
+    /// Such a counter would be reset to zero on its next use anyway, so dropping it does not
+    /// change any decision. Counters that are still in use are left in place.
+    /// </summary>
+    private void Sweep(TimeSpan window)
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        foreach (var entry in _counters)
+        {
+            if (entry.Value.TryRetire(now, window))
+                _counters.TryRemove(entry);
+        }
     }
 
     /// <summary>
@@ -49,11 +84,19 @@ public sealed class InMemoryRateLimitStore : IRateLimitStore
         private readonly object _lock = new();
         private int _count;
         private DateTimeOffset _windowStart = DateTimeOffset.UtcNow;
+        private bool _retired;
 
-        public RateLimitDecision RegisterAttempt(int limit, TimeSpan window)
+        /// <summary>
+        /// Registers one attempt. Returns <c>null</c> when this counter has been retired by a sweep,
+        /// in which case the caller must obtain a fresh counter and try again.
+        /// </summary>
+        public RateLimitDecision? RegisterAttempt(int limit, TimeSpan window)
         {
             lock (_lock)
             {
+                if (_retired)
+                    return null;
+
                 var now = DateTimeOffset.UtcNow;
 
                 if (now - _windowStart >= window)
@@ -69,6 +112,22 @@ public sealed class InMemoryRateLimitStore : IRateLimitStore
 
                 _count++;
                 return new RateLimitDecision(true, limit, Math.Max(0, limit - _count), resetsAt);
+            }
+        }
+
+        /// <summary>
+        /// Marks the counter as retired when its window expired more than one <paramref name="window"/> before
+        /// <paramref name="now"/>. Once retired, <see cref="RegisterAttempt"/> refuses to count.
+        /// </summary>
+        /// <returns><c>true</c> if the counter is (now) retired and may be removed from the map.</returns>
+        public bool TryRetire(DateTimeOffset now, TimeSpan window)
+        {
+            lock (_lock)
+            {
+                if (!_retired && now - _windowStart > window * 2)
+                    _retired = true;
+
+                return _retired;
             }
         }
     }

@@ -4,6 +4,8 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Security.Cryptography;
+using System.Text;
 using DotnetConfigServer.Common;
 using DotnetConfigServer.Middleware.RateLimiting;
 using DotnetConfigServer.Models;
@@ -22,6 +24,7 @@ namespace DotnetConfigServer.Middleware;
 public sealed class RateLimitingMiddleware
 {
     private static readonly TimeSpan Window = TimeSpan.FromMinutes(1);
+    private const int ApiKeyHashHexLength = 16;
 
     private readonly RequestDelegate _next;
     private readonly RateLimitOptions _options;
@@ -65,17 +68,17 @@ public sealed class RateLimitingMiddleware
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        _logger.LogInformation("RateLimitingMiddleware.InvokeAsync started");
+        _logger.LogDebug("RateLimitingMiddleware.InvokeAsync started");
 
         if (!_options.EnableRateLimiting)
         {
-            _logger.LogInformation("RateLimitingMiddleware.InvokeAsync exiting early because rate limiting is disabled");
+            _logger.LogDebug("RateLimitingMiddleware.InvokeAsync exiting early because rate limiting is disabled");
             await _next(context);
             return;
         }
 
         var clientKey = ResolveClientKey(context);
-        _logger.LogInformation("RateLimitingMiddleware resolved client key {ClientKey}", clientKey);
+        _logger.LogDebug("RateLimitingMiddleware resolved client key {ClientKey}", clientKey);
         var decision = await _store.EvaluateAsync(clientKey, _options.RequestsPerMinute, Window, context.RequestAborted);
 
         context.Response.Headers["X-RateLimit-Limit"] = decision.Limit.ToString();
@@ -87,7 +90,7 @@ public sealed class RateLimitingMiddleware
             var retryAfterSeconds = Math.Max(_options.RetryAfterSeconds, (int)Math.Ceiling(decision.RetryAfter.TotalSeconds));
 
             _logger.LogWarning("Rate limit exceeded for client {ClientKey}", clientKey);
-            _logger.LogInformation("RateLimitingMiddleware.InvokeAsync exiting early due to rate limit exceeded for client {ClientKey}", clientKey);
+            _logger.LogDebug("RateLimitingMiddleware.InvokeAsync exiting early due to rate limit exceeded for client {ClientKey}", clientKey);
 
             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
             context.Response.Headers.RetryAfter = retryAfterSeconds.ToString();
@@ -96,7 +99,7 @@ public sealed class RateLimitingMiddleware
         }
 
         await _next(context);
-        _logger.LogInformation("RateLimitingMiddleware.InvokeAsync completed successfully for client {ClientKey}", clientKey);
+        _logger.LogDebug("RateLimitingMiddleware.InvokeAsync completed successfully for client {ClientKey}", clientKey);
     }
 
     /// <summary>
@@ -104,7 +107,8 @@ public sealed class RateLimitingMiddleware
     /// the caller's API key when present (services behind NAT share a single
     /// IP, so IP alone would let them collectively exceed the intended limit
     /// or throttle each other unfairly), falling back to the remote IP address
-    /// when no API key header is supplied.
+    /// when no API key header is supplied. The API key is reduced to a truncated
+    /// SHA-256 digest so the raw secret never reaches logs or the counter store.
     /// </summary>
     private static string ResolveClientKey(HttpContext context)
     {
@@ -112,7 +116,10 @@ public sealed class RateLimitingMiddleware
         {
             var apiKey = apiKeyValues.ToString();
             if (!string.IsNullOrWhiteSpace(apiKey))
-                return $"apikey:{apiKey}";
+            {
+                var digest = SHA256.HashData(Encoding.UTF8.GetBytes(apiKey));
+                return $"apikey:{Convert.ToHexStringLower(digest)[..ApiKeyHashHexLength]}";
+            }
         }
 
         var clientIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
