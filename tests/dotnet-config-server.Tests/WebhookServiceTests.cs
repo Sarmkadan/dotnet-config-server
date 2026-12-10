@@ -5,6 +5,7 @@
 // =============================================================================
 
 using DotnetConfigServer.Common;
+using DotnetConfigServer.Events;
 using DotnetConfigServer.Exceptions;
 using DotnetConfigServer.Models;
 using DotnetConfigServer.Repositories;
@@ -574,5 +575,79 @@ public sealed class WebhookServiceTests
         subscription.RetryCount.Should().Be(0);
         subscription.Status.Should().Be(WebhookStatus.Active);
         subscription.LastDeliveryStatusCode.Should().Be(200);
+    }
+
+    /// <summary>
+    /// Tests that two separate <see cref="WebhookService"/> instances notifying concurrently about the same event
+    /// send only one HTTP request, because the in-flight guard is shared across instances.
+    /// </summary>
+    [Fact]
+    public async Task NotifyAsync_ConcurrentCallsOnSeparateInstances_SendsOnlyOneRequest()
+    {
+        var subscription = CreateValidSubscription();
+        _subscriptionRepositoryMock.Setup(r => r.GetActiveWebhooksAsync())
+            .ReturnsAsync(new List<WebhookSubscription> { subscription });
+        _deliveryRepositoryMock.Setup(r => r.GetByEventAndSubscriptionAsync(It.IsAny<Guid>(), It.IsAny<Guid>()))
+            .ReturnsAsync((WebhookDelivery?)null);
+        _deliveryRepositoryMock.Setup(r => r.AddAsync(It.IsAny<WebhookDelivery>())).Returns(Task.CompletedTask);
+        _deliveryRepositoryMock.Setup(r => r.UpdateAsync(It.IsAny<WebhookDelivery>())).Returns(Task.CompletedTask);
+        _deliveryRepositoryMock.Setup(r => r.SaveChangesAsync()).Returns(Task.CompletedTask);
+        _subscriptionRepositoryMock.Setup(r => r.UpdateAsync(It.IsAny<WebhookSubscription>())).Returns(Task.CompletedTask);
+
+        var handler = new BlockingHandler();
+        var first = new WebhookService(
+            _subscriptionRepositoryMock.Object,
+            _deliveryRepositoryMock.Object,
+            _loggerMock.Object,
+            new HttpClient(handler));
+        var second = new WebhookService(
+            _subscriptionRepositoryMock.Object,
+            _deliveryRepositoryMock.Object,
+            _loggerMock.Object,
+            new HttpClient(handler));
+
+        var domainEvent = new ConfigurationVersionCreatedEvent
+        {
+            ConfigurationId = Guid.NewGuid(),
+            VersionId = Guid.NewGuid(),
+            VersionNumber = "1.0.0"
+        };
+
+        var firstCall = first.NotifyAsync("ConfigurationVersionCreated", domainEvent);
+        await handler.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await second.NotifyAsync("ConfigurationVersionCreated", domainEvent).WaitAsync(TimeSpan.FromSeconds(5));
+
+        handler.Release();
+        await firstCall.WaitAsync(TimeSpan.FromSeconds(5));
+
+        handler.RequestCount.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Fake transport that counts requests and holds each one open until <see cref="Release"/> is called.
+    /// </summary>
+    private sealed class BlockingHandler : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _requestCount;
+
+        /// <summary>Completes when the first request reaches the transport.</summary>
+        public Task Entered => _entered.Task;
+
+        /// <summary>Number of requests that reached the transport.</summary>
+        public int RequestCount => Volatile.Read(ref _requestCount);
+
+        /// <summary>Allows all held requests to complete with HTTP 200.</summary>
+        public void Release() => _release.TrySetResult();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requestCount);
+            _entered.TrySetResult();
+            await _release.Task.WaitAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("ok") };
+        }
     }
 }

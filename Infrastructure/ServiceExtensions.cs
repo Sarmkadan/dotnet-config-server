@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using DotnetConfigServer.Common;
 using DotnetConfigServer.Data;
 using DotnetConfigServer.Repositories;
 using DotnetConfigServer.Services;
@@ -74,7 +75,6 @@ public static class ServiceExtensions
         services.AddScoped<IDiffViewerService, DiffViewerService>();
         services.AddScoped<IRollbackService, RollbackService>();
         services.AddScoped<IValidationRuleService, ValidationRuleService>();
-        services.AddScoped<IWebhookService, WebhookService>();
         services.AddScoped<IChangeRequestService, ChangeRequestService>();
 
         return services;
@@ -93,7 +93,7 @@ public static class ServiceExtensions
         services.AddHttpClient<IWebhookService, WebhookService>()
             .ConfigureHttpClient(client =>
             {
-                client.Timeout = TimeSpan.FromSeconds(30);
+                client.Timeout = TimeSpan.FromSeconds(AppConstants.Webhook.TimeoutSeconds);
                 client.DefaultRequestHeaders.Add("User-Agent", "DotnetConfigServer/1.0");
             });
 

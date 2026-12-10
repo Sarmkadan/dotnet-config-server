@@ -33,7 +33,9 @@ public sealed class WebhookService : IWebhookService
 
     // In-flight guard: prevents duplicate deliveries when NotifyAsync is called concurrently
     // for the same (eventId, subscriptionId) pair before the DB record is persisted.
-    private readonly ConcurrentDictionary<(Guid eventId, Guid subscriptionId), bool> _pendingDeliveries = new();
+    // Static because WebhookService is registered as a transient typed HttpClient, so every
+    // resolution gets a new instance; an instance field would never be shared between callers.
+    private static readonly ConcurrentDictionary<(Guid eventId, Guid subscriptionId), bool> _pendingDeliveries = new();
 
     public WebhookService(
         IWebhookSubscriptionRepository subscriptionRepository,
@@ -50,7 +52,6 @@ public sealed class WebhookService : IWebhookService
         _deliveryRepository = deliveryRepository;
         _logger = logger;
         _httpClient = httpClient;
-        _httpClient.Timeout = TimeSpan.FromSeconds(AppConstants.Webhook.TimeoutSeconds);
     }
 
     /// <summary>
