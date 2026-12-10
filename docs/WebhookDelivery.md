@@ -65,7 +65,7 @@ Represents a single delivery attempt of a webhook event to a subscriber endpoint
   **Throws:** `InvalidOperationException` if the delivery is already in a terminal state.
 
 - **`void ScheduleRetry()`**  
-  Schedules the next retry attempt by setting `NextRetryAt` to a future time based on the current attempt number and the subscription’s retry policy. Increments `AttemptNumber` and resets `StatusCode`, `ResponseTimeMs`, `ResponseBody`, and `ErrorMessage` for the next attempt.  
+  Schedules the next retry attempt by setting `NextRetryAt` to a future time based on the subscription’s retry policy. Does not change `AttemptNumber`; the retry caller increments it when the attempt starts. Resets `StatusCode`, `ResponseTimeMs`, `ResponseBody`, and `ErrorMessage` for the next attempt.  
   **Throws:** `InvalidOperationException` if the delivery is already in a terminal state or if the maximum number of retries has been reached.
 
 - **`bool ShouldRetry()`**  
@@ -147,4 +147,4 @@ await repository.SaveAsync(delivery);
 - **Nullability:** Properties `SentAt`, `ResponseTimeMs`, `ResponseBody`, `ErrorMessage`, `EventType`, `Url`, and `NextRetryAt` may be `null`. Code consuming these values should check for `null` before use.
 - **Method preconditions:** `MarkSuccess`, `MarkFailed`, and `ScheduleRetry` throw `InvalidOperationException` if called on a delivery that is already in a terminal state (status `Success` or `Failed` after all retries exhausted). Always check `ShouldRetry` before calling `ScheduleRetry`.
 - **Retry policy:** The exact delay calculated by `ScheduleRetry` depends on the subscription’s retry configuration (e.g., exponential backoff). The method does not enforce a maximum retry count; that is the caller’s responsibility via `ShouldRetry`.
-- **AttemptNumber:** Starts at `0` for the first attempt. After `ScheduleRetry` is called, `AttemptNumber` is incremented. The maximum allowed attempts is typically defined externally (e.g., in the subscription settings).
+- **AttemptNumber:** Starts at `0` for the first attempt. `ScheduleRetry` does not change it; `AttemptNumber` is incremented once when each retry attempt starts. The maximum allowed attempts is typically defined externally (e.g., in the subscription settings).

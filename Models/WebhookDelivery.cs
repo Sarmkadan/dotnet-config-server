@@ -90,7 +90,6 @@ public sealed class WebhookDelivery
     public void ScheduleRetry(int delaySeconds = 300)
     {
         Status = WebhookDeliveryStatus.Retry;
-        AttemptNumber++;
         NextRetryAt = DateTime.UtcNow.AddSeconds(delaySeconds);
     }
 

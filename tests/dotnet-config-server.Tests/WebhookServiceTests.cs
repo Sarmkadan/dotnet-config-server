@@ -361,6 +361,156 @@ public sealed class WebhookServiceTests
     }
 
     /// <summary>
+    /// Tests that a delivery whose first attempt threw an <see cref="HttpRequestException"/> is sent again on the next
+    /// retry pass once its backoff has elapsed, and that the successful second attempt is recorded.
+    /// </summary>
+    [Fact]
+    public async Task RetryFailedDeliveriesAsync_ThrownHttpRequestException_IsRetriedOnNextPass()
+    {
+        var subscription = SetupActiveSubscription();
+        SetupWriteOperations();
+        SetupHttpHandler(ThrowRequestError(), RespondWith(HttpStatusCode.OK));
+
+        var delivery = await _sut.DeliverAsync(subscription.Id, "{}", Guid.NewGuid());
+        delivery.Status.Should().Be(WebhookDeliveryStatus.Retry);
+
+        MakeRetryDue(delivery);
+        _deliveryRepositoryMock.Setup(r => r.GetFailedDeliveriesAsync()).ReturnsAsync(new List<WebhookDelivery> { delivery });
+
+        var count = await _sut.RetryFailedDeliveriesAsync();
+
+        count.Should().Be(1);
+        delivery.Status.Should().Be(WebhookDeliveryStatus.Success);
+        _httpHandlerMock.Protected().Verify("SendAsync", Times.Exactly(2), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    /// <summary>
+    /// Tests that each failed attempt increments <see cref="WebhookDelivery.AttemptNumber"/> exactly once,
+    /// going 1 to 2 to 3 across the initial delivery and two retry passes.
+    /// </summary>
+    [Fact]
+    public async Task RetryFailedDeliveriesAsync_RepeatedFailures_IncrementAttemptNumberOncePerAttempt()
+    {
+        var subscription = SetupActiveSubscription();
+        SetupWriteOperations();
+        SetupHttpHandler(ThrowRequestError(), ThrowRequestError(), ThrowRequestError());
+
+        var delivery = await _sut.DeliverAsync(subscription.Id, "{}", Guid.NewGuid());
+        delivery.AttemptNumber.Should().Be(1);
+        _deliveryRepositoryMock.Setup(r => r.GetFailedDeliveriesAsync()).ReturnsAsync(new List<WebhookDelivery> { delivery });
+
+        MakeRetryDue(delivery);
+        (await _sut.RetryFailedDeliveriesAsync()).Should().Be(0);
+        delivery.AttemptNumber.Should().Be(2);
+
+        MakeRetryDue(delivery);
+        (await _sut.RetryFailedDeliveriesAsync()).Should().Be(0);
+        delivery.AttemptNumber.Should().Be(3);
+        delivery.Status.Should().Be(WebhookDeliveryStatus.Retry);
+    }
+
+    /// <summary>
+    /// Tests that a single retry whose transport throws advances <see cref="WebhookDelivery.AttemptNumber"/> by one,
+    /// not two, and leaves the delivery scheduled for another attempt.
+    /// </summary>
+    [Fact]
+    public async Task RetryWebhookDeliveryAsync_ThrownHttpRequestException_IncrementsAttemptNumberOnce()
+    {
+        var subscription = SetupActiveSubscription();
+        SetupWriteOperations();
+        SetupHttpHandler(ThrowRequestError(), ThrowRequestError());
+
+        var delivery = await _sut.DeliverAsync(subscription.Id, "{}", Guid.NewGuid());
+        _deliveryRepositoryMock.Setup(r => r.GetByIdAsync(delivery.Id)).ReturnsAsync(delivery);
+
+        var succeeded = await _sut.RetryWebhookDeliveryAsync(delivery.Id);
+
+        succeeded.Should().BeFalse();
+        delivery.AttemptNumber.Should().Be(2);
+        delivery.Status.Should().Be(WebhookDeliveryStatus.Retry);
+    }
+
+    /// <summary>
+    /// Tests that a failed delivery whose <c>NextRetryAt</c> is still in the future is not sent on a retry pass.
+    /// </summary>
+    [Fact]
+    public async Task RetryFailedDeliveriesAsync_NextRetryAtInFuture_SkipsDelivery()
+    {
+        var subscription = SetupActiveSubscription();
+        SetupHttpHandler(RespondWith(HttpStatusCode.OK));
+        var delivery = new WebhookDelivery
+        {
+            WebhookSubscriptionId = subscription.Id,
+            Payload = "{}",
+            AttemptNumber = 1,
+            Status = WebhookDeliveryStatus.Retry,
+            NextRetryAt = DateTime.UtcNow.AddHours(1)
+        };
+        _deliveryRepositoryMock.Setup(r => r.GetFailedDeliveriesAsync()).ReturnsAsync(new List<WebhookDelivery> { delivery });
+        _deliveryRepositoryMock.Setup(r => r.SaveChangesAsync()).Returns(Task.CompletedTask);
+
+        var count = await _sut.RetryFailedDeliveriesAsync();
+
+        count.Should().Be(0);
+        delivery.AttemptNumber.Should().Be(1);
+        _httpHandlerMock.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    /// <summary>
+    /// Creates an active subscription and registers it with the subscription repository mock.
+    /// </summary>
+    /// <returns>The registered subscription, with a non-empty <see cref="WebhookSubscription.Id"/>.</returns>
+    private WebhookSubscription SetupActiveSubscription()
+    {
+        var subscription = CreateValidSubscription();
+        subscription.Id = Guid.NewGuid();
+        subscription.IsActive = true;
+        _subscriptionRepositoryMock.Setup(r => r.GetByIdAsync(subscription.Id)).ReturnsAsync(subscription);
+        return subscription;
+    }
+
+    /// <summary>
+    /// Configures the delivery and subscription repository mocks to accept writes without error.
+    /// </summary>
+    private void SetupWriteOperations()
+    {
+        _deliveryRepositoryMock.Setup(r => r.AddAsync(It.IsAny<WebhookDelivery>())).Returns(Task.CompletedTask);
+        _deliveryRepositoryMock.Setup(r => r.UpdateAsync(It.IsAny<WebhookDelivery>())).Returns(Task.CompletedTask);
+        _deliveryRepositoryMock.Setup(r => r.SaveChangesAsync()).Returns(Task.CompletedTask);
+        _subscriptionRepositoryMock.Setup(r => r.UpdateAsync(It.IsAny<WebhookSubscription>())).Returns(Task.CompletedTask);
+    }
+
+    /// <summary>
+    /// Queues the outcomes returned by the mocked HTTP handler, one per outgoing request, in call order.
+    /// </summary>
+    /// <param name="responses">Outcome factories; each call to the handler consumes the next one.</param>
+    private void SetupHttpHandler(params Func<Task<HttpResponseMessage>>[] responses)
+    {
+        var queue = new Queue<Func<Task<HttpResponseMessage>>>(responses);
+        _httpHandlerMock.Protected()
+            .Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns(() => queue.Dequeue()());
+    }
+
+    /// <summary>
+    /// Creates an outcome that returns an HTTP response with the given status code.
+    /// </summary>
+    private static Func<Task<HttpResponseMessage>> RespondWith(HttpStatusCode statusCode) =>
+        () => Task.FromResult(new HttpResponseMessage(statusCode) { Content = new StringContent("{}") });
+
+    /// <summary>
+    /// Creates an outcome that fails the request with an <see cref="HttpRequestException"/>, as a DNS or connection error does.
+    /// </summary>
+    private static Func<Task<HttpResponseMessage>> ThrowRequestError() =>
+        () => Task.FromException<HttpResponseMessage>(new HttpRequestException("connection reset by peer"));
+
+    /// <summary>
+    /// Moves a delivery's <c>NextRetryAt</c> into the past, simulating the backoff delay having elapsed.
+    /// </summary>
+    private static void MakeRetryDue(WebhookDelivery delivery) =>
+        delivery.NextRetryAt = DateTime.UtcNow.AddMinutes(-1);
+
+    /// <summary>
     /// Tests that generating a signature without a secret throws a configuration exception.
     /// </summary>
     [Fact]

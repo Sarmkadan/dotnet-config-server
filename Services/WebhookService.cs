@@ -288,15 +288,21 @@ public sealed class WebhookService : IWebhookService
         ArgumentOutOfRangeException.ThrowIfLessThan(maxRetries, 1);
         
         var failedDeliveries = await _deliveryRepository.GetFailedDeliveriesAsync();
+        var now = DateTime.UtcNow;
         int retryCount = 0;
 
         foreach (var delivery in failedDeliveries)
         {
+            if (delivery.NextRetryAt is { } nextRetryAt && nextRetryAt > now)
+                continue;
+
             if (delivery.AttemptNumber < maxRetries)
             {
                 var subscription = await _subscriptionRepository.GetByIdAsync(delivery.WebhookSubscriptionId);
                 if (subscription is not null && subscription.IsActive)
                 {
+                    delivery.AttemptNumber++;
+
                     try
                     {
                         await SendWebhookAsync(subscription, delivery);

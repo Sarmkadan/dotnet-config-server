@@ -12,7 +12,7 @@ The worker runs a loop with the following steps:
 
 1. **Wait for the check interval.** The loop runs one batch, then waits 5 minutes (`_checkInterval`) before the next batch. The first batch runs immediately after the service starts.
 2. **Query eligible deliveries.** A new DI scope is created for each batch. The worker calls `IWebhookDeliveryRepository.GetFailedDeliveriesAsync(maxRetries, maxAgeHours)`, which returns deliveries that match all of the following:
-   - `Status` is `Failed`.
+   - `Status` is `Failed` or `Retry`.
    - `AttemptNumber` is less than `maxRetries` (5).
    - `CreatedAt` is within the last `maxAgeHours` (24) hours.
    - `NextRetryAt` is either unset or less than or equal to the current UTC time.

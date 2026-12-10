@@ -149,7 +149,10 @@ public sealed class WebhookDeliveryRepository : BaseRepository<WebhookDelivery>,
 
     public async Task<List<WebhookDelivery>> GetFailedDeliveriesAsync()
     {
-        return await _dbSet.Where(d => d.Status == WebhookDeliveryStatus.Failed)
+        var now = DateTime.UtcNow;
+        return await _dbSet.Where(d =>
+                (d.Status == WebhookDeliveryStatus.Failed || d.Status == WebhookDeliveryStatus.Retry) &&
+                (d.NextRetryAt == null || d.NextRetryAt <= now))
             .OrderBy(d => d.NextRetryAt).ToListAsync();
     }
 
@@ -176,7 +179,7 @@ public sealed class WebhookDeliveryRepository : BaseRepository<WebhookDelivery>,
         var oldestCreatedAt = now.AddHours(-maxAgeHours);
 
         return await _dbSet.Where(d =>
-                d.Status == WebhookDeliveryStatus.Failed &&
+                (d.Status == WebhookDeliveryStatus.Failed || d.Status == WebhookDeliveryStatus.Retry) &&
                 d.AttemptNumber < maxRetries &&
                 d.CreatedAt >= oldestCreatedAt &&
                 (d.NextRetryAt == null || d.NextRetryAt <= now))
