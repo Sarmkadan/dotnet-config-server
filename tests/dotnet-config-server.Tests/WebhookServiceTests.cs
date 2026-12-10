@@ -199,6 +199,77 @@ public sealed class WebhookServiceTests
     }
 
     /// <summary>
+    /// Tests that updating a subscription replaces its trigger event filter, so NotifyAsync honours the new events.
+    /// </summary>
+    [Fact]
+    public async Task UpdateSubscriptionAsync_WithTriggerEvents_ReplacesTriggerEvents()
+    {
+        var id = Guid.NewGuid();
+        var existing = CreateValidSubscription();
+        existing.Id = id;
+        existing.TriggerEvents = new List<string> { "ConfigurationCreated" };
+        var updated = CreateValidSubscription();
+        updated.TriggerEvents = new List<string> { "ConfigurationUpdated", "VersionCreated" };
+
+        _subscriptionRepositoryMock.Setup(r => r.GetByIdAsync(id)).ReturnsAsync(existing);
+        _subscriptionRepositoryMock.Setup(r => r.UpdateAsync(It.IsAny<WebhookSubscription>())).Returns(Task.CompletedTask);
+        _subscriptionRepositoryMock.Setup(r => r.SaveChangesAsync()).Returns(Task.CompletedTask);
+
+        var result = await _sut.UpdateSubscriptionAsync(id, updated, "editor");
+
+        result.TriggerEvents.Should().BeEquivalentTo(new[] { "ConfigurationUpdated", "VersionCreated" });
+    }
+
+    /// <summary>
+    /// Tests that enabling signature verification on a subscription without a secret generates one during the update.
+    /// </summary>
+    [Fact]
+    public async Task UpdateSubscriptionAsync_EnablingVerifySignatureWithoutSecret_GeneratesSecret()
+    {
+        var id = Guid.NewGuid();
+        var existing = CreateValidSubscription();
+        existing.Id = id;
+        existing.VerifySignature = false;
+        existing.Secret = null;
+        var updated = CreateValidSubscription();
+        updated.VerifySignature = true;
+        updated.Secret = null;
+
+        _subscriptionRepositoryMock.Setup(r => r.GetByIdAsync(id)).ReturnsAsync(existing);
+        _subscriptionRepositoryMock.Setup(r => r.UpdateAsync(It.IsAny<WebhookSubscription>())).Returns(Task.CompletedTask);
+        _subscriptionRepositoryMock.Setup(r => r.SaveChangesAsync()).Returns(Task.CompletedTask);
+
+        var result = await _sut.UpdateSubscriptionAsync(id, updated, "editor");
+
+        result.VerifySignature.Should().BeTrue();
+        result.Secret.Should().NotBeNullOrEmpty();
+    }
+
+    /// <summary>
+    /// Tests that an update with a null secret keeps the secret already stored on the subscription.
+    /// </summary>
+    [Fact]
+    public async Task UpdateSubscriptionAsync_WithNullSecret_KeepsExistingSecret()
+    {
+        var id = Guid.NewGuid();
+        var existing = CreateValidSubscription();
+        existing.Id = id;
+        existing.VerifySignature = true;
+        existing.Secret = "existing-secret";
+        var updated = CreateValidSubscription();
+        updated.VerifySignature = true;
+        updated.Secret = null;
+
+        _subscriptionRepositoryMock.Setup(r => r.GetByIdAsync(id)).ReturnsAsync(existing);
+        _subscriptionRepositoryMock.Setup(r => r.UpdateAsync(It.IsAny<WebhookSubscription>())).Returns(Task.CompletedTask);
+        _subscriptionRepositoryMock.Setup(r => r.SaveChangesAsync()).Returns(Task.CompletedTask);
+
+        var result = await _sut.UpdateSubscriptionAsync(id, updated, "editor");
+
+        result.Secret.Should().Be("existing-secret");
+    }
+
+    /// <summary>
     /// Tests that deleting a non-existent subscription throws a configuration not found exception.
     /// </summary>
     [Fact]

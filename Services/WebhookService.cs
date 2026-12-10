@@ -112,6 +112,20 @@ public sealed class WebhookService : IWebhookService
         existing.Name = subscription.Name;
         existing.Url = subscription.Url;
         existing.Description = subscription.Description;
+        existing.TriggerEvents = subscription.TriggerEvents ?? new List<string>();
+        existing.CustomHeaders = subscription.CustomHeaders ?? new Dictionary<string, string>();
+        existing.VerifySignature = subscription.VerifySignature;
+
+        // A null or empty secret in the request keeps the stored one.
+        if (!string.IsNullOrEmpty(subscription.Secret))
+            existing.Secret = subscription.Secret;
+
+        if (existing.VerifySignature && string.IsNullOrEmpty(existing.Secret))
+        {
+            existing.Secret = Convert.ToBase64String(
+                System.Security.Cryptography.RandomNumberGenerator.GetBytes(SecretByteLength));
+        }
+
         existing.UpdatedBy = userId;
         existing.UpdatedAt = DateTime.UtcNow;
 

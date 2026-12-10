@@ -127,9 +127,16 @@ public sealed class WebhooksController : ControllerBase
             if (existing is null)
                 return NotFound(new { error = "Webhook subscription not found" });
 
+            existing.Name = subscription.Name;
             existing.Url = subscription.Url;
+            existing.Description = subscription.Description;
             existing.TriggerEvents = subscription.TriggerEvents;
-            existing.Secret = subscription.Secret;
+            existing.CustomHeaders = subscription.CustomHeaders;
+            existing.VerifySignature = subscription.VerifySignature;
+            if (!string.IsNullOrEmpty(subscription.Secret))
+                existing.Secret = subscription.Secret;
+            if (existing.VerifySignature && string.IsNullOrEmpty(existing.Secret))
+                existing.Secret = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
             existing.IsActive = subscription.IsActive;
             existing.UpdatedAt = DateTime.UtcNow;
 
