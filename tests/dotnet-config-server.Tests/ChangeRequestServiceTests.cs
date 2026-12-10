@@ -356,6 +356,110 @@ public sealed class ChangeRequestServiceTests
 	}
 
 	/// <summary>
+	/// Tests that a requester cannot approve their own change request and the request stays Pending.
+	/// </summary>
+	[Fact]
+	public async Task ApproveAsync_WithSelfApproval_ThrowsValidationExceptionAndLeavesPending()
+	{
+		var id = Guid.NewGuid();
+		var request = CreateValidRequest();
+		request.Id = id;
+		request.Status = ChangeRequestStatus.Pending;
+
+		_repositoryMock.Setup(r => r.GetByIdAsync(id)).ReturnsAsync(request);
+
+		_loggerMock.Object.LogWarning("Attempting self-approval of change request {Id}", id);
+		var act = () => _sut.ApproveAsync(id, request.RequestedBy);
+
+		await act.Should().ThrowAsync<ValidationException>();
+		request.Status.Should().Be(ChangeRequestStatus.Pending);
+		_repositoryMock.Verify(r => r.UpdateAsync(It.IsAny<ChangeRequest>()), Times.Never);
+	}
+
+	/// <summary>
+	/// Tests that a failing apply leaves an Approved, unapplied request that ApplyApprovedAsync can retry.
+	/// </summary>
+	[Fact]
+	public async Task ApproveAsync_WhenApplyFails_LeavesRequestApprovedAndUnapplied()
+	{
+		var id = Guid.NewGuid();
+		var keyId = Guid.NewGuid();
+		var request = CreateValidRequest();
+		request.Id = id;
+		request.Status = ChangeRequestStatus.Pending;
+		request.ConfigurationKeyId = keyId;
+
+		_repositoryMock.Setup(r => r.GetByIdAsync(id)).ReturnsAsync(request);
+		_repositoryMock.Setup(r => r.UpdateAsync(It.IsAny<ChangeRequest>())).Returns(Task.CompletedTask);
+		_repositoryMock.Setup(r => r.SaveChangesAsync()).Returns(Task.CompletedTask);
+		_configServiceMock.Setup(s => s.UpdateKeyAsync(keyId, It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new ConfigurationException("Downstream store unavailable"));
+
+		_loggerMock.Object.LogWarning("Approving change request {Id} whose apply will fail", id);
+		var act = () => _sut.ApproveAsync(id, "reviewer", applyImmediately: true);
+
+		await act.Should().ThrowAsync<ConfigurationException>();
+		request.Status.Should().Be(ChangeRequestStatus.Approved);
+		request.AppliedAt.Should().BeNull();
+	}
+
+	/// <summary>
+	/// Tests that ApplyApprovedAsync re-applies an Approved request once the underlying problem is fixed.
+	/// </summary>
+	[Fact]
+	public async Task ApplyApprovedAsync_AfterFailedApply_SucceedsOnceFixed()
+	{
+		var id = Guid.NewGuid();
+		var keyId = Guid.NewGuid();
+		var request = CreateValidRequest();
+		request.Id = id;
+		request.Status = ChangeRequestStatus.Approved;
+		request.ConfigurationKeyId = keyId;
+		var storeAvailable = false;
+
+		_repositoryMock.Setup(r => r.GetByIdAsync(id)).ReturnsAsync(request);
+		_repositoryMock.Setup(r => r.UpdateAsync(It.IsAny<ChangeRequest>())).Returns(Task.CompletedTask);
+		_repositoryMock.Setup(r => r.SaveChangesAsync()).Returns(Task.CompletedTask);
+		_configServiceMock.Setup(s => s.UpdateKeyAsync(keyId, It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+			.Returns<Guid, string, string, CancellationToken>((_, _, _, _) => storeAvailable
+				? Task.FromResult(new ConfigurationKey { Id = keyId, Key = "key", Value = "new-value", ConfigurationId = Guid.NewGuid(), VersionId = Guid.NewGuid(), CreatedBy = "admin" })
+				: Task.FromException<ConfigurationKey>(new ConfigurationException("Downstream store unavailable")));
+
+		_loggerMock.Object.LogInformation("Retrying apply of approved change request {Id} while store is down", id);
+		var failing = () => _sut.ApplyApprovedAsync(id, "operator");
+		await failing.Should().ThrowAsync<ConfigurationException>();
+		request.Status.Should().Be(ChangeRequestStatus.Approved);
+
+		storeAvailable = true;
+		_loggerMock.Object.LogInformation("Retrying apply of approved change request {Id} after store recovered", id);
+		var result = await _sut.ApplyApprovedAsync(id, "operator");
+
+		result.Status.Should().Be(ChangeRequestStatus.Applied);
+		result.AppliedBy.Should().Be("operator");
+		result.AppliedAt.Should().NotBeNull();
+	}
+
+	/// <summary>
+	/// Tests that ApplyApprovedAsync rejects a request that is not in the Approved status.
+	/// </summary>
+	[Fact]
+	public async Task ApplyApprovedAsync_WithPendingRequest_ThrowsConfigurationException()
+	{
+		var id = Guid.NewGuid();
+		var request = CreateValidRequest();
+		request.Id = id;
+		request.Status = ChangeRequestStatus.Pending;
+
+		_repositoryMock.Setup(r => r.GetByIdAsync(id)).ReturnsAsync(request);
+
+		_loggerMock.Object.LogWarning("Applying non-approved change request {Id}", id);
+		var act = () => _sut.ApplyApprovedAsync(id, "operator");
+
+		await act.Should().ThrowAsync<ConfigurationException>();
+		_configServiceMock.Verify(s => s.UpdateKeyAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+	}
+
+	/// <summary>
 	/// Tests that retrieving pending change requests returns only requests with Pending status.
 	/// </summary>
 	[Fact]

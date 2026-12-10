@@ -40,6 +40,11 @@ public interface IChangeRequestService
     Task<ChangeRequest> ApproveAsync(Guid id, string reviewerId, string? comment = null, bool applyImmediately = true);
 
     /// <summary>
+    /// Applies a change request that is Approved but not yet Applied, e.g. after an earlier apply failed.
+    /// </summary>
+    Task<ChangeRequest> ApplyApprovedAsync(Guid id, string appliedBy);
+
+    /// <summary>
     /// Rejects a change request.
     /// </summary>
     Task<ChangeRequest> RejectAsync(Guid id, string reviewerId, string? comment = null);

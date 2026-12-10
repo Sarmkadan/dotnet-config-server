@@ -19,6 +19,8 @@ public sealed class ChangeRequestService : IChangeRequestService
 {
     private const string RequestNotFoundFormat = "Change request {0} not found";
     private const string RequestNotPendingFormat = "Change request {0} is not pending (status: {1})";
+    private const string RequestNotApprovedFormat = "Change request {0} is not approved (status: {1})";
+    private const string SelfApprovalMessage = "Requester cannot approve their own change request";
 
     private readonly IChangeRequestRepository _repository;
     private readonly IConfigurationService _configurationService;
@@ -80,9 +82,11 @@ public sealed class ChangeRequestService : IChangeRequestService
         => await _repository.GetByIdAsync(id);
 
     /// <summary>
-    /// Approves a pending change request.
-    /// The caller is responsible for applying the change after approval when <paramref name="applyImmediately"/> is true.
+    /// Approves a pending change request. The reviewer must differ from the requester (case-insensitive).
+    /// The request is persisted as Approved before the change is applied, so if applying fails it stays
+    /// Approved and can be retried with <see cref="ApplyApprovedAsync"/>; the apply exception is rethrown.
     /// </summary>
+    /// <exception cref="ValidationException">Thrown when <paramref name="reviewerId"/> equals the requester.</exception>
     public async Task<ChangeRequest> ApproveAsync(Guid id, string reviewerId, string? comment = null, bool applyImmediately = true)
     {
         ArgumentException.ThrowIfNullOrEmpty(reviewerId);
@@ -93,6 +97,9 @@ public sealed class ChangeRequestService : IChangeRequestService
         if (request.Status != ChangeRequestStatus.Pending)
             throw new ConfigurationException(string.Format(RequestNotPendingFormat, id, request.Status));
 
+        if (string.Equals(reviewerId, request.RequestedBy, StringComparison.OrdinalIgnoreCase))
+            throw new ValidationException(SelfApprovalMessage, new Dictionary<string, List<string>>());
+
         request.Approve(reviewerId, comment);
         await _repository.UpdateAsync(request);
         await _repository.SaveChangesAsync();
@@ -102,6 +109,26 @@ public sealed class ChangeRequestService : IChangeRequestService
         if (applyImmediately)
             await ApplyAsync(request, reviewerId);
 
+        return request;
+    }
+
+    /// <summary>
+    /// Applies a request that is Approved but not yet Applied, for example after a previous apply failed.
+    /// On success the status becomes Applied; on failure the request stays Approved and the exception is rethrown.
+    /// </summary>
+    /// <exception cref="ConfigurationNotFoundException">Thrown when no request has the given <paramref name="id"/>.</exception>
+    /// <exception cref="ConfigurationException">Thrown when the request is not in the Approved status.</exception>
+    public async Task<ChangeRequest> ApplyApprovedAsync(Guid id, string appliedBy)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(appliedBy);
+
+        var request = await _repository.GetByIdAsync(id)
+            ?? throw new ConfigurationNotFoundException(string.Format(RequestNotFoundFormat, id));
+
+        if (request.Status != ChangeRequestStatus.Approved)
+            throw new ConfigurationException(string.Format(RequestNotApprovedFormat, id, request.Status));
+
+        await ApplyAsync(request, appliedBy);
         return request;
     }
 

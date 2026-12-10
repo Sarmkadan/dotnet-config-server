@@ -115,6 +115,10 @@ public sealed class ChangeRequestsController : ControllerBase
         {
             return NotFound(new { error = ex.Message });
         }
+        catch (ValidationException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
         catch (ConfigurationException ex)
         {
             return BadRequest(new { error = ex.Message });
