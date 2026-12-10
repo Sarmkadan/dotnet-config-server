@@ -19,6 +19,7 @@ public sealed class ValidationRuleService : IValidationRuleService
 {
     private const string EmptyJsonObject = "{}";
     private const string ParametersErrorKey = "Parameters";
+    private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(100);
 
     private readonly IValidationRuleRepository _validationRuleRepository;
     private readonly IConfigurationService _configurationService;
@@ -131,8 +132,15 @@ public sealed class ValidationRuleService : IValidationRuleService
         foreach (var rule in rules)
         {
             ct.ThrowIfCancellationRequested();
-            var matchingKeys = GetMatchingKeys(keys, rule).ToList();
-            violations.AddRange(EvaluateRule(rule, matchingKeys, keys));
+            try
+            {
+                var matchingKeys = GetMatchingKeys(keys, rule).ToList();
+                violations.AddRange(EvaluateRule(rule, matchingKeys, keys));
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                violations.Add(CreateViolation(rule, rule.TargetKeyPattern ?? "*", "Regex evaluation timed out."));
+            }
         }
 
         return new ValidationRuleResult
@@ -147,7 +155,7 @@ public sealed class ValidationRuleService : IValidationRuleService
         if (string.IsNullOrWhiteSpace(rule.TargetKeyPattern))
             return keys;
 
-        var regex = new Regex(rule.TargetKeyPattern, RegexOptions.Compiled);
+        var regex = new Regex(rule.TargetKeyPattern, RegexOptions.None, RegexMatchTimeout);
         return keys.Where(key => regex.IsMatch(key.Key));
     }
 
@@ -159,14 +167,9 @@ public sealed class ValidationRuleService : IValidationRuleService
         return rule.RuleType switch
         {
             ValidationRuleType.Required => EvaluateRequiredRule(rule, matchingKeys),
-            ValidationRuleType.Regex => EvaluateValueRule(rule, matchingKeys, value => Regex.IsMatch(value, rule.Parameters ?? string.Empty),
-                $"Value must match regex pattern '{rule.Parameters}'."),
-            ValidationRuleType.MinLength => EvaluateValueRule(rule, matchingKeys,
-                value => value.Length >= int.Parse(rule.Parameters ?? "0", System.Globalization.CultureInfo.InvariantCulture),
-                $"Value must be at least {rule.Parameters} characters long."),
-            ValidationRuleType.MaxLength => EvaluateValueRule(rule, matchingKeys,
-                value => value.Length <= int.Parse(rule.Parameters ?? "0", System.Globalization.CultureInfo.InvariantCulture),
-                $"Value must be at most {rule.Parameters} characters long."),
+            ValidationRuleType.Regex => EvaluateRegexRule(rule, matchingKeys),
+            ValidationRuleType.MinLength => EvaluateLengthRule(rule, matchingKeys, isMinimum: true),
+            ValidationRuleType.MaxLength => EvaluateLengthRule(rule, matchingKeys, isMinimum: false),
             ValidationRuleType.AllowedValues => EvaluateAllowedValuesRule(rule, matchingKeys),
             ValidationRuleType.NumericRange => EvaluateNumericRangeRule(rule, matchingKeys),
             ValidationRuleType.Url => EvaluateValueRule(rule, matchingKeys,
@@ -203,6 +206,45 @@ public sealed class ValidationRuleService : IValidationRuleService
             .Where(key => !isValid(key.Value))
             .Select(key => CreateViolation(rule, key.Key, message))
             .ToList();
+    }
+
+    private static List<ValidationViolation> EvaluateRegexRule(ValidationRule rule, List<ConfigurationKey> matchingKeys)
+    {
+        var violations = new List<ValidationViolation>();
+        if (matchingKeys.Count == 0)
+            return violations;
+
+        var regex = new Regex(rule.Parameters ?? string.Empty, RegexOptions.None, RegexMatchTimeout);
+        foreach (var key in matchingKeys)
+        {
+            try
+            {
+                if (!regex.IsMatch(key.Value))
+                    violations.Add(CreateViolation(rule, key.Key, $"Value must match regex pattern '{rule.Parameters}'."));
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                violations.Add(CreateViolation(rule, key.Key, "Value could not be checked against the regex pattern within the time limit."));
+            }
+        }
+
+        return violations;
+    }
+
+    private static List<ValidationViolation> EvaluateLengthRule(ValidationRule rule, List<ConfigurationKey> matchingKeys, bool isMinimum)
+    {
+        if (!int.TryParse(rule.Parameters ?? "0", System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var limit))
+        {
+            return matchingKeys
+                .Select(key => CreateViolation(rule, key.Key, "Length rule requires an integer parameter."))
+                .ToList();
+        }
+
+        return isMinimum
+            ? EvaluateValueRule(rule, matchingKeys, value => value.Length >= limit,
+                $"Value must be at least {rule.Parameters} characters long.")
+            : EvaluateValueRule(rule, matchingKeys, value => value.Length <= limit,
+                $"Value must be at most {rule.Parameters} characters long.");
     }
 
     private static List<ValidationViolation> EvaluateAllowedValuesRule(ValidationRule rule, List<ConfigurationKey> matchingKeys)
@@ -309,7 +351,7 @@ public sealed class ValidationRuleService : IValidationRuleService
         {
             try
             {
-                _ = new Regex(rule.TargetKeyPattern);
+                _ = new Regex(rule.TargetKeyPattern, RegexOptions.None, RegexMatchTimeout);
             }
             catch (ArgumentException ex)
             {
@@ -352,7 +394,7 @@ public sealed class ValidationRuleService : IValidationRuleService
 
         try
         {
-            _ = new Regex(rule.Parameters);
+            _ = new Regex(rule.Parameters, RegexOptions.None, RegexMatchTimeout);
         }
         catch (ArgumentException ex)
         {

@@ -464,4 +464,103 @@ public sealed class ValidationRuleServiceTests
             "Completed validation for configuration {ConfigurationId}: valid with no rules applied",
             configurationId);
     }
+
+    /// <summary>
+    /// Verifies that a catastrophic-backtracking regex in a rule's parameters is cut off by the
+    /// match timeout: evaluation returns quickly with a violation instead of hanging or throwing.
+    /// </summary>
+    /// <returns>A <see cref="Task"/> representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task ValidateConfigurationAsync_CatastrophicBacktrackingRegex_ReturnsViolationQuickly()
+    {
+        var configurationId = Guid.NewGuid();
+        var versionId = Guid.NewGuid();
+        var ruleId = Guid.NewGuid();
+        var keys = new List<ConfigurationKey>
+        {
+            new()
+            {
+                Key = "Token",
+                Value = new string('a', 30) + "!",
+                ConfigurationId = configurationId,
+                VersionId = versionId,
+                CreatedBy = "admin",
+                ValueType = ConfigurationValueType.String
+            }
+        };
+        var rules = new List<ValidationRule>
+        {
+            new()
+            {
+                Id = ruleId,
+                Name = "Token shape",
+                ConfigurationId = configurationId,
+                RuleType = ValidationRuleType.Regex,
+                Parameters = "^(a+)+$",
+                TargetKeyPattern = "^Token$",
+                CreatedBy = "admin"
+            }
+        };
+
+        _configurationServiceMock.Setup(s => s.GetKeysAsync(configurationId, versionId, true)).ReturnsAsync(keys);
+        _validationRuleRepositoryMock.Setup(r => r.GetApplicableRulesAsync(configurationId)).ReturnsAsync(rules);
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var result = await _sut.ValidateConfigurationAsync(configurationId, versionId);
+        stopwatch.Stop();
+
+        stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+        result.IsValid.Should().BeFalse();
+        result.Violations.Should().ContainSingle();
+        result.Violations[0].RuleId.Should().Be(ruleId);
+        result.Violations[0].KeyName.Should().Be("Token");
+    }
+
+    /// <summary>
+    /// Ensures that a MinLength rule whose parameter is not an integer produces a violation for the
+    /// matching key instead of throwing a <see cref="FormatException"/> during evaluation.
+    /// </summary>
+    /// <returns>A <see cref="Task"/> representing the asynchronous test operation.</returns>
+    [Fact]
+    public async Task ValidateConfigurationAsync_MinLengthRuleWithNonNumericParameters_ReturnsViolation()
+    {
+        var configurationId = Guid.NewGuid();
+        var versionId = Guid.NewGuid();
+        var ruleId = Guid.NewGuid();
+        var keys = new List<ConfigurationKey>
+        {
+            new()
+            {
+                Key = "Name",
+                Value = "abc",
+                ConfigurationId = configurationId,
+                VersionId = versionId,
+                CreatedBy = "admin",
+                ValueType = ConfigurationValueType.String
+            }
+        };
+        var rules = new List<ValidationRule>
+        {
+            new()
+            {
+                Id = ruleId,
+                Name = "Name length",
+                ConfigurationId = configurationId,
+                RuleType = ValidationRuleType.MinLength,
+                Parameters = "three",
+                TargetKeyPattern = "^Name$",
+                CreatedBy = "admin"
+            }
+        };
+
+        _configurationServiceMock.Setup(s => s.GetKeysAsync(configurationId, versionId, true)).ReturnsAsync(keys);
+        _validationRuleRepositoryMock.Setup(r => r.GetApplicableRulesAsync(configurationId)).ReturnsAsync(rules);
+
+        var result = await _sut.ValidateConfigurationAsync(configurationId, versionId);
+
+        result.IsValid.Should().BeFalse();
+        result.Violations.Should().ContainSingle();
+        result.Violations[0].RuleId.Should().Be(ruleId);
+        result.Violations[0].KeyName.Should().Be("Name");
+    }
 }
