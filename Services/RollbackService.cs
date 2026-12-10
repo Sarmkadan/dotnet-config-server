@@ -18,11 +18,13 @@ namespace DotnetConfigServer.Services;
 public sealed class RollbackService : IRollbackService
 {
     private const string RollbackEntityType = "Rollback";
+    private const string MaskedValue = "***";
 
     private readonly IVersioningService _versioningService;
     private readonly IAuditLogRepository _auditLogRepository;
     private readonly ILogger<RollbackService> _logger;
     private readonly IConfigurationKeyRepository _keyRepository;
+    private readonly IEncryptionService _encryptionService;
 
     /// <summary>
     /// Initializes a new instance of <see cref="RollbackService"/>.
@@ -31,12 +33,14 @@ public sealed class RollbackService : IRollbackService
         IVersioningService versioningService,
         IAuditLogRepository auditLogRepository,
         ILogger<RollbackService> logger,
-        IConfigurationKeyRepository keyRepository)
+        IConfigurationKeyRepository keyRepository,
+        IEncryptionService encryptionService)
     {
         _versioningService = versioningService;
         _auditLogRepository = auditLogRepository;
         _logger = logger;
         _keyRepository = keyRepository;
+        _encryptionService = encryptionService;
     }
 
     /// <inheritdoc />
@@ -137,31 +141,33 @@ public sealed class RollbackService : IRollbackService
         var targetKeys = await _keyRepository.GetByVersionAsync(targetVersionId);
         var activeKeys = await _keyRepository.GetByVersionAsync(activeVersion.Id);
 
+        var targetByKey = IndexByKey(targetKeys);
+        var activeByKey = IndexByKey(activeKeys);
+
         var changes = new List<DiffEntry>();
 
-        // Find keys that would be added (present in target but not in active)
+        // Find keys that would be added (present in target but not in active) or modified
         foreach (var targetKey in targetKeys)
         {
-            var activeKey = activeKeys.FirstOrDefault(k => k.Key == targetKey.Key);
-            if (activeKey is null)
+            if (!activeByKey.TryGetValue(targetKey.Key, out var activeKey))
             {
                 changes.Add(new DiffEntry
                 {
                     Key = targetKey.Key,
                     ChangeType = ChangeType.Added,
                     OldValue = null,
-                    NewValue = targetKey.Value,
+                    NewValue = DisplayValue(targetKey),
                     CreatedAt = DateTime.UtcNow
                 });
             }
-            else if (activeKey.Value != targetKey.Value)
+            else if (!await ValuesEqualAsync(activeKey, targetKey, configurationId))
             {
                 changes.Add(new DiffEntry
                 {
                     Key = targetKey.Key,
                     ChangeType = ChangeType.Modified,
-                    OldValue = activeKey.Value,
-                    NewValue = targetKey.Value,
+                    OldValue = DisplayValue(activeKey),
+                    NewValue = DisplayValue(targetKey),
                     CreatedAt = DateTime.UtcNow
                 });
             }
@@ -170,13 +176,13 @@ public sealed class RollbackService : IRollbackService
         // Find keys that would be deleted (present in active but not in target)
         foreach (var activeKey in activeKeys)
         {
-            if (!targetKeys.Any(k => k.Key == activeKey.Key))
+            if (!targetByKey.ContainsKey(activeKey.Key))
             {
                 changes.Add(new DiffEntry
                 {
                     Key = activeKey.Key,
                     ChangeType = ChangeType.Deleted,
-                    OldValue = activeKey.Value,
+                    OldValue = DisplayValue(activeKey),
                     NewValue = null,
                     CreatedAt = DateTime.UtcNow
                 });
@@ -197,7 +203,7 @@ public sealed class RollbackService : IRollbackService
 
         // Check for safety - if any required key would be deleted, mark as unsafe
         var requiredKeysToDelete = activeKeys
-            .Where(k => k.IsRequired && !targetKeys.Any(t => t.Key == k.Key))
+            .Where(k => k.IsRequired && !targetByKey.ContainsKey(k.Key))
             .ToList();
 
         if (requiredKeysToDelete.Any())
@@ -223,11 +229,54 @@ public sealed class RollbackService : IRollbackService
         return preview;
     }
 
-    private static RollbackRecord MapRecord(AuditLog auditLog)
+    private static Dictionary<string, ConfigurationKey> IndexByKey(IEnumerable<ConfigurationKey> keys)
     {
-        var metadata = string.IsNullOrWhiteSpace(auditLog.NewValues)
-            ? null
-            : JsonSerializer.Deserialize<RollbackAuditMetadata>(auditLog.NewValues);
+        var index = new Dictionary<string, ConfigurationKey>(StringComparer.Ordinal);
+        foreach (var key in keys)
+            index.TryAdd(key.Key, key);
+
+        return index;
+    }
+
+    private static string DisplayValue(ConfigurationKey key) => key.IsEncrypted ? MaskedValue : key.Value;
+
+    /// <summary>
+    /// Compares two values of the same key by plaintext. Encrypted values are randomised per encryption,
+    /// so ciphertexts are only compared after decryption. A value that cannot be decrypted is reported as changed.
+    /// </summary>
+    private async Task<bool> ValuesEqualAsync(ConfigurationKey activeKey, ConfigurationKey targetKey, Guid configurationId)
+    {
+        if (string.Equals(activeKey.Value, targetKey.Value, StringComparison.Ordinal))
+            return true;
+
+        if (!activeKey.IsEncrypted && !targetKey.IsEncrypted)
+            return false;
+
+        try
+        {
+            var activePlainText = activeKey.IsEncrypted
+                ? await _encryptionService.DecryptAsync(activeKey.Value, configurationId)
+                : activeKey.Value;
+            var targetPlainText = targetKey.IsEncrypted
+                ? await _encryptionService.DecryptAsync(targetKey.Value, configurationId)
+                : targetKey.Value;
+
+            return string.Equals(activePlainText, targetPlainText, StringComparison.Ordinal);
+        }
+        catch (Exception ex) when (ex is ConfigurationException or ArgumentException)
+        {
+            _logger.LogWarning(
+                ex,
+                "Could not decrypt a value of key {Key} for configuration {ConfigurationId}; reporting it as modified",
+                targetKey.Key,
+                configurationId);
+            return false;
+        }
+    }
+
+    private RollbackRecord MapRecord(AuditLog auditLog)
+    {
+        var metadata = TryReadMetadata(auditLog);
 
         return new RollbackRecord
         {
@@ -239,6 +288,22 @@ public sealed class RollbackService : IRollbackService
             PerformedBy = metadata?.PerformedBy ?? auditLog.UserId,
             PerformedAt = metadata?.PerformedAt ?? auditLog.Timestamp
         };
+    }
+
+    private RollbackAuditMetadata? TryReadMetadata(AuditLog auditLog)
+    {
+        if (string.IsNullOrWhiteSpace(auditLog.NewValues))
+            return null;
+
+        try
+        {
+            return JsonSerializer.Deserialize<RollbackAuditMetadata>(auditLog.NewValues);
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "Audit log {AuditLogId} has malformed rollback metadata; falling back to audit fields", auditLog.Id);
+            return null;
+        }
     }
 
     private sealed class RollbackAuditMetadata
