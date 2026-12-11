@@ -59,6 +59,7 @@ public sealed class ConfigurationSnapshotService : IConfigurationSnapshotService
 
   public async Task<ConfigurationSnapshot> CreateSnapshotAsync(Guid configurationId, string userId, string? reason = null)
   {
+    ArgumentOutOfRangeException.ThrowIfEqual(configurationId, Guid.Empty);
     ArgumentException.ThrowIfNullOrEmpty(userId);
 
     var config = await _configRepository.GetByIdAsync(configurationId);
@@ -87,16 +88,19 @@ public sealed class ConfigurationSnapshotService : IConfigurationSnapshotService
 
   public async Task<ConfigurationSnapshot?> GetSnapshotAsync(Guid snapshotId)
   {
+    ArgumentOutOfRangeException.ThrowIfEqual(snapshotId, Guid.Empty);
     return await _snapshotRepository.GetByIdAsync(snapshotId);
   }
 
   public async Task<List<ConfigurationSnapshot>> GetConfigurationSnapshotsAsync(Guid configurationId)
   {
+    ArgumentOutOfRangeException.ThrowIfEqual(configurationId, Guid.Empty);
     return await _snapshotRepository.GetByConfigurationAsync(configurationId);
   }
 
   public async Task RestoreFromSnapshotAsync(Guid snapshotId, string userId, string reason)
   {
+    ArgumentOutOfRangeException.ThrowIfEqual(snapshotId, Guid.Empty);
     ArgumentException.ThrowIfNullOrEmpty(userId);
     ArgumentException.ThrowIfNullOrEmpty(reason);
 
@@ -148,6 +152,19 @@ public sealed class ConfigurationSnapshotService : IConfigurationSnapshotService
         Value = keyData.Value,
         IsEncrypted = keyData.IsEncrypted,
         IsActive = keyData.IsActive,
+        ValueType = (ConfigurationValueType)keyData.ValueType,
+        DefaultValue = keyData.DefaultValue,
+        Description = keyData.Description,
+        IsRequired = keyData.IsRequired,
+        IsSensitive = keyData.IsSensitive,
+        ValidationRegex = keyData.ValidationRegex,
+        MinLength = keyData.MinLength,
+        MaxLength = keyData.MaxLength,
+        AllowedValues = keyData.AllowedValues,
+        MinValue = keyData.MinValue,
+        MaxValue = keyData.MaxValue,
+        ValidateAsUrl = keyData.ValidateAsUrl,
+        ValidateAsJson = keyData.ValidateAsJson,
         CreatedAt = DateTime.UtcNow,
         UpdatedAt = DateTime.UtcNow,
         CreatedBy = userId
