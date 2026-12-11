@@ -52,6 +52,13 @@ public class DotnetConfigServerOptions
     /// </summary>
     public SecurityOptions Security { get; set; } = new();
 
+    /// <summary>
+    /// When true (default), every endpoint except the health checks and Swagger requires a valid <c>X-API-Key</c>
+    /// header matching an active application. Set to false only for local development or tests: all endpoints
+    /// are then anonymous.
+    /// </summary>
+    public bool RequireApiKey { get; set; } = true;
+
     public override string ToString() => $"DotnetConfigServerOptions {{ ApplicationSettings = {ApplicationSettings}, Encryption = {Encryption}, Webhook = {Webhook}, RateLimit = {RateLimit}, Cache = {Cache}, Database = {Database} }}";
 }
 

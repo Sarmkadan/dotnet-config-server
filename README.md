@@ -9,6 +9,7 @@ A production-grade centralized configuration server for .NET microservices with 
 - [Quick Start](#quick-start)
 - [Health Checks](#health-checks)
 - [Observability](#observability)
+- [Authentication](#authentication)
 - [Rate Limiting](#rate-limiting)
 - [Overview](#overview)
 - [Features](#features)
@@ -173,6 +174,29 @@ builder.Services.AddOpenTelemetry()
 To scrape Prometheus instead, replace `AddOtlpExporter()` with `AddPrometheusExporter()` from `OpenTelemetry.Exporter.Prometheus.AspNetCore` and map the endpoint with `app.MapPrometheusScrapingEndpoint()`. The counter names are exported as-is, with `_total` already present, so `config_reloads_total` appears unchanged in Prometheus.
 
 To confirm the instruments are emitting without an exporter, subscribe a `MeterListener` to `DotnetConfigServer` and filter on the instrument names above, as `tests/dotnet-config-server.Tests/WatchServiceMetricsTests.cs` does.
+
+## Authentication
+
+Callers identify themselves with the `X-API-Key` header. The value must match the `ApiKey` of an active, non-deleted application. A request with no key, an unknown key, or the key of a deactivated or deleted application gets `401 Unauthorized`.
+
+```bash
+curl -i -H "X-API-Key: <api-key>" https://localhost:5001/api/v1/applications
+```
+
+The health endpoints (`/health`, `/health/live`, `/health/ready`) and, in Development, the OpenAPI document and Swagger UI stay anonymous.
+
+**Default: `RequireApiKey` is `true`.** The option is `DotnetConfigServer:RequireApiKey`. Set it to `false` only for local development or tests; every endpoint is then anonymous. For example, for a local run:
+
+```bash
+DotnetConfigServer__RequireApiKey=false dotnet run
+```
+
+Creating an application (`POST /api/v1/applications`) also requires a key, so the first application has to be created while `RequireApiKey` is `false`. The server does not generate keys on create: send an `apiKey` value in the request body that you generate yourself, keep it, then set `RequireApiKey` back to `true`.
+
+Limitations:
+
+- API keys are stored as plain text in the `Applications` table, so anyone who can read that table can use them.
+- Authentication only identifies the calling application. Controllers do not check which application owns the configuration they touch, so any authenticated application can read and change another application's configuration.
 
 ## Rate Limiting
 

@@ -140,6 +140,11 @@ try
         });
     });
 
+    // API-key authentication. DotnetConfigServer:RequireApiKey defaults to true; when true, every endpoint
+    // without explicit metadata requires a valid X-API-Key, and health checks / Swagger opt out below.
+    var requireApiKey = builder.Configuration.GetValue("DotnetConfigServer:RequireApiKey", true);
+    builder.Services.AddApiKeyAuthentication(requireApiKey);
+
     builder.Services.AddHealthChecks()
         .AddCheck<ProcessLivenessHealthCheck>("process", tags: ["live"])
         .AddCheck<ConfigStoreReadinessHealthCheck>("config-store", tags: ["ready"])
@@ -196,7 +201,7 @@ try
 
     if (app.Environment.IsDevelopment())
     {
-        app.MapOpenApi();
+        app.MapOpenApi().AllowAnonymous();
         app.UseSwaggerUI(c =>
         {
             c.SwaggerEndpoint("/openapi/v1.json", "Dotnet Config Server API v1");
@@ -206,17 +211,18 @@ try
     app.UseResponseCompression();
     app.UseHttpsRedirection();
     app.UseCors("AllowAll");
+    app.UseAuthentication();
     app.UseAuthorization();
     app.MapControllers();
-    app.MapHealthChecks("/health");
+    app.MapHealthChecks("/health").AllowAnonymous();
     app.MapHealthChecks("/health/live", new HealthCheckOptions
     {
         Predicate = check => check.Tags.Contains("live")
-    });
+    }).AllowAnonymous();
     app.MapHealthChecks("/health/ready", new HealthCheckOptions
     {
         Predicate = check => check.Tags.Contains("ready")
-    });
+    }).AllowAnonymous();
 
     Log.Information("Dotnet Config Server started successfully with Phase 2 features");
     await app.RunAsync();
