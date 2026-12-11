@@ -6,9 +6,11 @@
 
 using DotnetConfigServer.Common;
 using DotnetConfigServer.Data;
+using DotnetConfigServer.Models;
 using DotnetConfigServer.Repositories;
 using DotnetConfigServer.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace DotnetConfigServer.Infrastructure;
 
@@ -81,7 +83,9 @@ public static class ServiceExtensions
     }
 
     /// <summary>
-    /// Configures HTTP client for webhook delivery with default timeout and headers
+    /// Configures HTTP client for webhook delivery with default timeout and headers. Unless
+    /// <c>DotnetConfigServer:Webhook:AllowPrivateNetworkTargets</c> is <c>true</c>, connections to internal
+    /// addresses are refused and redirects are not followed.
     /// </summary>
     /// <param name="services">The <see cref="IServiceCollection"/> instance to configure</param>
     /// <returns>The configured <see cref="IServiceCollection"/></returns>
@@ -95,9 +99,34 @@ public static class ServiceExtensions
             {
                 client.Timeout = TimeSpan.FromSeconds(AppConstants.Webhook.TimeoutSeconds);
                 client.DefaultRequestHeaders.Add("User-Agent", "DotnetConfigServer/1.0");
+            })
+            .ConfigurePrimaryHttpMessageHandler(serviceProvider =>
+            {
+                var allowPrivateTargets = serviceProvider.GetService<IOptions<DotnetConfigServerOptions>>()?.Value.Webhook.AllowPrivateNetworkTargets ?? false;
+                return CreateWebhookHandler(allowPrivateTargets);
             });
 
         return services;
+    }
+
+    /// <summary>
+    /// Creates the primary handler for webhook deliveries. Redirects are never followed, so a 3xx from a subscriber
+    /// is reported as a failed delivery instead of sending the request to a second, unchecked target.
+    /// </summary>
+    /// <param name="allowPrivateNetworkTargets">When <c>false</c>, every connection is checked by <see cref="WebhookAddressPolicy"/>.</param>
+    private static SocketsHttpHandler CreateWebhookHandler(bool allowPrivateNetworkTargets)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false
+        };
+
+        if (!allowPrivateNetworkTargets)
+        {
+            handler.ConnectCallback = WebhookAddressPolicy.ConnectAsync;
+        }
+
+        return handler;
     }
 
     /// <summary>

@@ -183,6 +183,13 @@ public class WebhookOptions
     /// Enable automatic webhook retries
     /// </summary>
     public bool EnableAutoRetry { get; set; } = true;
+
+    /// <summary>
+    /// Allow webhook deliveries to loopback, link-local, RFC1918 private, IPv6 unique-local and unspecified addresses.
+    /// Defaults to <c>false</c>, which refuses those targets when a connection opens (after DNS resolution, so DNS
+    /// rebinding is covered). Set to <c>true</c> only when subscribers live on the internal network.
+    /// </summary>
+    public bool AllowPrivateNetworkTargets { get; set; } = false;
 }
 
 public class RateLimitOptions

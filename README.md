@@ -3295,6 +3295,26 @@ The `WebhooksController` provides RESTful API endpoints for managing webhook sub
 - Comprehensive error handling and logging
 - Integration with webhook service for delivery management
 
+### Outbound Target Restrictions
+
+Subscriber URLs are called from the server, so by default deliveries and test calls refuse internal targets (server-side request forgery protection). The check runs when each connection opens, after DNS resolution, so a hostname that resolves to an internal address is refused too. Redirects are not followed: a 3xx response is reported as a failed delivery.
+
+Blocked address ranges: loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), link-local (`169.254.0.0/16`, `fe80::/10`), RFC1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and IPv6 unique-local (`fc00::/7`). IPv4-mapped IPv6 addresses are classified by their IPv4 address.
+
+To deliver to internal services, opt in with `DotnetConfigServer:Webhook:AllowPrivateNetworkTargets` (default `false`):
+
+```json
+{
+  "DotnetConfigServer": {
+    "Webhook": {
+      "AllowPrivateNetworkTargets": true
+    }
+  }
+}
+```
+
+The setting applies to every webhook subscription. Leave it `false` on servers that accept subscriptions from untrusted API clients.
+
 ### Usage Example
 
 ```csharp
