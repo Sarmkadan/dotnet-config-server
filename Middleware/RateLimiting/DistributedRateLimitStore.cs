@@ -63,9 +63,7 @@ public sealed class DistributedRateLimitStore : IRateLimitStore
         var now = DateTimeOffset.UtcNow;
 
         var existingBytes = await _cache.GetAsync(cacheKey, cancellationToken).ConfigureAwait(false);
-        var state = existingBytes is { Length: > 0 }
-            ? JsonSerializer.Deserialize<WindowState>(existingBytes) ?? new WindowState(now, 0)
-            : new WindowState(now, 0);
+        var state = TryReadState(existingBytes) ?? new WindowState(now, 0);
 
         if (now - state.WindowStart >= window)
             state = new WindowState(now, 0);
@@ -84,6 +82,25 @@ public sealed class DistributedRateLimitStore : IRateLimitStore
         }, cancellationToken).ConfigureAwait(false);
 
         return new RateLimitDecision(true, limit, Math.Max(0, limit - updated.Count), resetsAt);
+    }
+
+    /// <summary>
+    /// Deserializes a stored window. Returns null for missing or unreadable entries so the
+    /// caller starts a fresh window instead of failing the request.
+    /// </summary>
+    private static WindowState? TryReadState(byte[]? bytes)
+    {
+        if (bytes is not { Length: > 0 })
+            return null;
+
+        try
+        {
+            return JsonSerializer.Deserialize<WindowState>(bytes);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private sealed record WindowState(DateTimeOffset WindowStart, int Count);
