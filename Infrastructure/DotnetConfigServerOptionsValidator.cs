@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using DotnetConfigServer.Common;
 using DotnetConfigServer.Models;
 using Microsoft.Extensions.Options;
 
@@ -24,11 +25,37 @@ public sealed class DotnetConfigServerOptionsValidator : IValidateOptions<Dotnet
         var failures = new List<string>();
 
         ValidateEncryptionKeySize(options.Encryption, failures);
+        ValidateMasterKey(options.Encryption, failures);
         ValidateTrustedOrigins(options.Security.TrustedOrigins, failures);
 
         return failures.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(failures);
+    }
+
+    /// <summary>
+    /// When <c>MasterKey</c> is set it must be base64 for exactly 32 bytes (AES-256). The value
+    /// itself is never included in the failure message.
+    /// </summary>
+    private static void ValidateMasterKey(EncryptionOptions encryption, List<string> failures)
+    {
+        if (string.IsNullOrWhiteSpace(encryption.MasterKey))
+            return;
+
+        var isValid = false;
+        try
+        {
+            isValid = Convert.FromBase64String(encryption.MasterKey).Length == AppConstants.Encryption.AesKeySize / 8;
+        }
+        catch (FormatException)
+        {
+            // Reported below without echoing the configured value.
+        }
+
+        if (!isValid)
+        {
+            failures.Add("EncryptionOptions.MasterKey must be a base64-encoded 256-bit (32-byte) key; the configured value is not shown");
+        }
     }
 
     /// <summary>

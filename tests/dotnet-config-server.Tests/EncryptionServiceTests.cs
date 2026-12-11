@@ -5,6 +5,7 @@
 // =============================================================================
 
 using System.Security.Cryptography;
+using System.Text;
 using DotnetConfigServer.Common;
 using DotnetConfigServer.Exceptions;
 using DotnetConfigServer.Models;
@@ -12,6 +13,7 @@ using DotnetConfigServer.Repositories;
 using DotnetConfigServer.Services;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Moq;
 using Xunit;
 
@@ -34,6 +36,11 @@ public sealed class EncryptionServiceTests
     private readonly Mock<ILogger<EncryptionService>> _loggerMock;
 
     /// <summary>
+    /// Base64 master key (key-encryption key) supplied to <see cref="_sut"/>, generated per test instance.
+    /// </summary>
+    private readonly string _masterKey;
+
+    /// <summary>
     /// System under test - the encryption service being validated.
     /// </summary>
     private readonly EncryptionService _sut;
@@ -45,7 +52,62 @@ public sealed class EncryptionServiceTests
     {
         _keyRepositoryMock = new Mock<IEncryptionKeyRepository>();
         _loggerMock = new Mock<ILogger<EncryptionService>>();
-        _sut = new EncryptionService(_keyRepositoryMock.Object, _loggerMock.Object);
+        _masterKey = NewMasterKey();
+        _sut = new EncryptionService(_keyRepositoryMock.Object, _loggerMock.Object, CreateOptions(_masterKey));
+    }
+
+    /// <summary>
+    /// Generates a random base64-encoded 256-bit master key.
+    /// </summary>
+    private static string NewMasterKey() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(AppConstants.Encryption.AesKeySize / 8));
+
+    /// <summary>
+    /// Wraps a master key value in the options type consumed by <see cref="EncryptionService"/>.
+    /// </summary>
+    private static IOptions<DotnetConfigServerOptions> CreateOptions(string? masterKey) =>
+        Options.Create(new DotnetConfigServerOptions { Encryption = new EncryptionOptions { MasterKey = masterKey } });
+
+    /// <summary>
+    /// Recovers the raw key from a wrapped <see cref="EncryptionKey.EncryptedKey"/> using the documented layout
+    /// (version | nonce | tag | ciphertext, AES-256-GCM, salt as associated data).
+    /// </summary>
+    private static byte[] UnwrapWithMasterKey(byte[] wrapped, string masterKeyBase64, byte[] salt)
+    {
+        var masterKey = Convert.FromBase64String(masterKeyBase64);
+        var nonce = wrapped.AsSpan(1, 12);
+        var tag = wrapped.AsSpan(13, 16);
+        var ciphertext = wrapped.AsSpan(29);
+        var rawKey = new byte[ciphertext.Length];
+
+        using var aesGcm = new AesGcm(masterKey, 16);
+        aesGcm.Decrypt(nonce, ciphertext, tag, rawKey, salt);
+        return rawKey;
+    }
+
+    /// <summary>
+    /// Produces ciphertext exactly as the pre-envelope implementation did: the AES key is PBKDF2 over the
+    /// raw key stored in <see cref="EncryptionKey.EncryptedKey"/>, with a random IV prepended to the body.
+    /// </summary>
+    private static string EncryptWithLegacyPipeline(string plainText, byte[] rawKey, byte[] salt, string keyId)
+    {
+        byte[] aesKey;
+        using (var pbkdf2 = new Rfc2898DeriveBytes(rawKey, salt, AppConstants.Encryption.AesIterations, HashAlgorithmName.SHA256))
+        {
+            aesKey = pbkdf2.GetBytes(AppConstants.Encryption.AesKeySize / 8);
+        }
+
+        using var aes = Aes.Create();
+        aes.KeySize = AppConstants.Encryption.AesKeySize;
+        aes.Mode = CipherMode.CBC;
+        aes.Padding = PaddingMode.PKCS7;
+        aes.Key = aesKey;
+        aes.GenerateIV();
+
+        var plainBytes = Encoding.UTF8.GetBytes(plainText);
+        using var encryptor = aes.CreateEncryptor();
+        var body = encryptor.TransformFinalBlock(plainBytes, 0, plainBytes.Length);
+        var payload = Convert.ToBase64String(aes.IV.Concat(body).ToArray());
+        return $"v{AppConstants.Encryption.CurrentCiphertextVersion}:{keyId}:{payload}";
     }
 
     /// <summary>
@@ -219,6 +281,113 @@ public sealed class EncryptionServiceTests
         key.KeyId.Should().NotBeNullOrWhiteSpace();
         key.ExpiresAt.Should().BeAfter(DateTime.UtcNow);
         key.CreatedBy.Should().Be("system");
+    }
+
+    /// <summary>
+    /// Tests that the stored <see cref="EncryptionKey.EncryptedKey"/> is the master-key-wrapped form of the
+    /// data-encryption key and not the raw key bytes.
+    /// </summary>
+    [Fact]
+    public void GenerateNewKey_StoredEncryptedKeyDiffersFromRawKey()
+    {
+        var key = _sut.GenerateNewKey("wrapped-key");
+        var rawKey = UnwrapWithMasterKey(key.EncryptedKey, _masterKey, key.Salt);
+
+        key.EncryptedKey.Should().NotEqual(rawKey);
+        key.EncryptedKey.Should().NotContainInOrder(rawKey);
+    }
+
+    /// <summary>
+    /// Tests that a freshly generated, wrapped key encrypts and decrypts a value end to end.
+    /// </summary>
+    [Fact]
+    public void GenerateNewKey_WrappedKey_RoundTripsEncryptAndDecrypt()
+    {
+        var key = _sut.GenerateNewKey("round-trip-key");
+        const string plainText = "database-password-value";
+
+        var cipherText = _sut.Encrypt(plainText, key);
+
+        _sut.Decrypt(cipherText, key).Should().Be(plainText);
+    }
+
+    /// <summary>
+    /// Tests that generating a key without a configured master key fails instead of storing the raw key.
+    /// </summary>
+    [Fact]
+    public void GenerateNewKey_WithoutMasterKey_ThrowsEncryptionException()
+    {
+        var serviceWithoutKek = new EncryptionService(_keyRepositoryMock.Object, _loggerMock.Object);
+
+        var act = () => serviceWithoutKek.GenerateNewKey("no-kek-key");
+
+        act.Should().Throw<EncryptionException>()
+           .WithMessage("*MasterKey*");
+    }
+
+    /// <summary>
+    /// Tests that a key wrapped under one master key cannot be unwrapped by a service configured with another,
+    /// and that the failure surfaces as an <see cref="EncryptionException"/>.
+    /// </summary>
+    [Fact]
+    public void Decrypt_KeyWrappedWithDifferentMasterKey_ThrowsEncryptionException()
+    {
+        var key = _sut.GenerateNewKey("kek-a-key");
+        var cipherText = _sut.Encrypt("secret-value", key);
+        var serviceWithOtherKek = new EncryptionService(
+            _keyRepositoryMock.Object,
+            _loggerMock.Object,
+            CreateOptions(NewMasterKey()));
+
+        var act = () => serviceWithOtherKek.Decrypt(cipherText, key);
+
+        act.Should().Throw<EncryptionException>();
+    }
+
+    /// <summary>
+    /// Tests that modifying a wrapped key is detected by the AES-GCM tag rather than producing a wrong key.
+    /// </summary>
+    [Fact]
+    public void Decrypt_TamperedWrappedKey_ThrowsEncryptionException()
+    {
+        var key = _sut.GenerateNewKey("tamper-key");
+        var cipherText = _sut.Encrypt("secret-value", key);
+        var tampered = (byte[])key.EncryptedKey.Clone();
+        tampered[^1] ^= 0x01;
+        key.EncryptedKey = tampered;
+
+        var act = () => _sut.Decrypt(cipherText, key);
+
+        act.Should().Throw<EncryptionException>();
+    }
+
+    /// <summary>
+    /// Tests that a legacy key stored as raw 32-byte material, encrypted with the pre-envelope pipeline,
+    /// still decrypts, both with and without a master key configured.
+    /// </summary>
+    [Fact]
+    public void Decrypt_LegacyPlaintextKey_StillDecrypts()
+    {
+        var rawKey = RandomNumberGenerator.GetBytes(AppConstants.Encryption.AesKeySize / 8);
+        var salt = RandomNumberGenerator.GetBytes(AppConstants.Encryption.AesSaltSize);
+        var legacyKey = new EncryptionKey
+        {
+            KeyId = Guid.NewGuid().ToString(),
+            Name = "legacy-key",
+            Algorithm = EncryptionAlgorithm.AES256,
+            EncryptedKey = rawKey,
+            Salt = salt,
+            IsActive = true,
+            IsPrimary = true,
+            ExpiresAt = DateTime.UtcNow.AddYears(1),
+            CreatedBy = "system"
+        };
+        const string plainText = "legacy-secret-value";
+        var cipherText = EncryptWithLegacyPipeline(plainText, rawKey, salt, legacyKey.KeyId);
+        var serviceWithoutKek = new EncryptionService(_keyRepositoryMock.Object, _loggerMock.Object);
+
+        _sut.Decrypt(cipherText, legacyKey).Should().Be(plainText);
+        serviceWithoutKek.Decrypt(cipherText, legacyKey).Should().Be(plainText);
     }
 
     /// <summary>

@@ -42,7 +42,14 @@ public sealed class EncryptionWorkflowIntegrationTests
 
         _encryptionService = new EncryptionService(
             _keyRepositoryMock.Object,
-            new Mock<ILogger<EncryptionService>>().Object);
+            new Mock<ILogger<EncryptionService>>().Object,
+            Microsoft.Extensions.Options.Options.Create(new DotnetConfigServerOptions
+            {
+                Encryption = new EncryptionOptions
+                {
+                    MasterKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(AppConstants.Encryption.AesKeySize / 8))
+                }
+            }));
 
         _configurationService = new ConfigurationService(
             _configRepoMock.Object,

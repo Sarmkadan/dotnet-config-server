@@ -144,6 +144,14 @@ public class EncryptionOptions
         "^(AES256|AES192|AES128)$",
         ErrorMessage = "Algorithm must be AES256, AES192, or AES128")]
     public string Algorithm { get; set; } = "AES256";
+
+    /// <summary>
+    /// Base64-encoded 256-bit key-encryption key (KEK) that wraps newly generated data-encryption
+    /// keys with AES-GCM. Required before any new key can be generated; keys already stored
+    /// unwrapped remain usable without it. Bind from the <c>DotnetConfigServer__Encryption__MasterKey</c>
+    /// environment variable rather than committed configuration. Never log this value.
+    /// </summary>
+    public string? MasterKey { get; set; }
 }
 
 public class WebhookOptions

@@ -11,6 +11,7 @@ using System.Text.RegularExpressions;
 using DotnetConfigServer.Common;
 using DotnetConfigServer.Models;
 using DotnetConfigServer.Repositories;
+using Microsoft.Extensions.Options;
 
 using DotnetConfigServer.Exceptions;
 namespace DotnetConfigServer.Services;
@@ -42,16 +43,58 @@ public sealed class EncryptionService : IEncryptionService
     private const int BitsPerByte = 8;
     private const int DerivedKeyLengthBytes = 32; // 256 bits, matches AppConstants.Encryption.AesKeySize
 
+    /// <summary>
+    /// Length of a raw AES-256 data-encryption key. A stored <c>EncryptedKey</c> of exactly this
+    /// length is a legacy key that was persisted unwrapped.
+    /// </summary>
+    private const int RawKeyLengthBytes = 32;
+
+    /// <summary>
+    /// Leading byte of a data-encryption key wrapped by the master key. Layout:
+    /// version (1) | nonce (12) | GCM tag (16) | ciphertext (<see cref="RawKeyLengthBytes"/>).
+    /// </summary>
+    private const byte WrappedKeyFormatVersion = 1;
+    private const int GcmNonceSizeBytes = 12;
+    private const int GcmTagSizeBytes = 16;
+
     private readonly IEncryptionKeyRepository _keyRepository;
     private readonly ILogger<EncryptionService> _logger;
 
-    public EncryptionService(IEncryptionKeyRepository keyRepository, ILogger<EncryptionService> logger)
+    /// <summary>
+    /// Key-encryption key that wraps newly generated data-encryption keys. Null when
+    /// <c>EncryptionOptions.MasterKey</c> is not configured.
+    /// </summary>
+    private readonly byte[]? _masterKey;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EncryptionService"/> class.
+    /// </summary>
+    /// <param name="keyRepository">Repository that persists encryption keys.</param>
+    /// <param name="logger">Logger for encryption diagnostics. Never receives key material.</param>
+    /// <param name="options">
+    /// Source of <c>EncryptionOptions.MasterKey</c>. When omitted or the key is blank, new keys cannot be
+    /// generated, but keys stored before envelope encryption continue to work.
+    /// </param>
+    /// <exception cref="FormatException">Thrown when the configured master key is not valid base64.</exception>
+    /// <exception cref="EncryptionException">Thrown when the configured master key does not decode to 32 bytes.</exception>
+    public EncryptionService(
+        IEncryptionKeyRepository keyRepository,
+        ILogger<EncryptionService> logger,
+        IOptions<DotnetConfigServerOptions>? options = null)
     {
         ArgumentNullException.ThrowIfNull(keyRepository);
         ArgumentNullException.ThrowIfNull(logger);
 
         _keyRepository = keyRepository;
         _logger = logger;
+
+        var configuredMasterKey = options?.Value.Encryption.MasterKey;
+        _masterKey = string.IsNullOrWhiteSpace(configuredMasterKey)
+            ? null
+            : Convert.FromBase64String(configuredMasterKey);
+
+        if (_masterKey is not null && _masterKey.Length != RawKeyLengthBytes)
+            throw new EncryptionException("EncryptionOptions.MasterKey must decode to a 256-bit (32-byte) key");
     }
 
     /// <summary>
@@ -417,11 +460,55 @@ public sealed class EncryptionService : IEncryptionService
         return payload;
     }
 
+    /// <summary>
+    /// Recovers the raw data-encryption key from <see cref="EncryptionKey.EncryptedKey"/> and derives
+    /// the AES key from it with PBKDF2. A stored value of exactly 32 bytes is a legacy unwrapped key
+    /// and is used as-is; a wrapped value is unwrapped with the master key using AES-256-GCM, with the
+    /// salt as associated data.
+    /// </summary>
+    /// <exception cref="EncryptionException">
+    /// Thrown when the stored format is unrecognized, the key is wrapped but no master key is configured,
+    /// or the unwrap fails (wrong master key or tampered key material).
+    /// </exception>
     private byte[] DeriveKeyFromEncryptedKey(EncryptionKey key)
     {
+        byte[] rawKey;
+        var stored = key.EncryptedKey;
+        if (stored.Length == RawKeyLengthBytes)
+        {
+            // Legacy key persisted before envelope encryption was introduced.
+            rawKey = stored;
+        }
+        else if (stored.Length == 1 + GcmNonceSizeBytes + GcmTagSizeBytes + RawKeyLengthBytes &&
+                 stored[0] == WrappedKeyFormatVersion)
+        {
+            if (_masterKey is null)
+                throw new EncryptionException($"Encryption key {key.KeyId} is wrapped but EncryptionOptions.MasterKey is not configured");
+
+            var nonce = stored.AsSpan(1, GcmNonceSizeBytes);
+            var tag = stored.AsSpan(1 + GcmNonceSizeBytes, GcmTagSizeBytes);
+            var ciphertext = stored.AsSpan(1 + GcmNonceSizeBytes + GcmTagSizeBytes);
+
+            rawKey = new byte[RawKeyLengthBytes];
+            try
+            {
+                using var aesGcm = new AesGcm(_masterKey, GcmTagSizeBytes);
+                aesGcm.Decrypt(nonce, ciphertext, tag, rawKey, key.Salt);
+            }
+            catch (CryptographicException ex)
+            {
+                throw new EncryptionException(
+                    $"Failed to unwrap encryption key {key.KeyId}; the master key is wrong or the key material was tampered with", ex);
+            }
+        }
+        else
+        {
+            throw new EncryptionException($"Encryption key {key.KeyId} has an unrecognized key format");
+        }
+
         // Use actual key material for derivation, not the KeyId string
         using (var pbkdf2 = new Rfc2898DeriveBytes(
-            key.EncryptedKey,
+            rawKey,
             key.Salt,
             AppConstants.Encryption.AesIterations,
             HashAlgorithmName.SHA256))
@@ -430,8 +517,33 @@ public sealed class EncryptionService : IEncryptionService
         }
     }
 
+    /// <summary>
+    /// Wraps a raw data-encryption key with the master key using AES-256-GCM. The salt is bound as
+    /// associated data, so a wrapped key cannot be moved onto a different key record without detection.
+    /// </summary>
+    /// <param name="key">The raw data-encryption key to wrap.</param>
+    /// <param name="salt">The salt stored alongside the key; used as associated data.</param>
+    /// <returns>The wrapped key in the layout read by <see cref="DeriveKeyFromEncryptedKey"/>.</returns>
+    /// <exception cref="EncryptionException">Thrown when no master key is configured. Keys are never stored unwrapped.</exception>
     private byte[] DeriveAndEncryptKey(byte[] key, byte[] salt)
     {
-        return key; // Store key encrypted in repository
+        if (_masterKey is null)
+            throw new EncryptionException("EncryptionOptions.MasterKey is not configured; refusing to store an unwrapped encryption key");
+
+        var nonce = RandomNumberGenerator.GetBytes(GcmNonceSizeBytes);
+        var tag = new byte[GcmTagSizeBytes];
+        var ciphertext = new byte[key.Length];
+
+        using (var aesGcm = new AesGcm(_masterKey, GcmTagSizeBytes))
+        {
+            aesGcm.Encrypt(nonce, key, ciphertext, tag, salt);
+        }
+
+        var wrapped = new byte[1 + nonce.Length + tag.Length + ciphertext.Length];
+        wrapped[0] = WrappedKeyFormatVersion;
+        nonce.CopyTo(wrapped, 1);
+        tag.CopyTo(wrapped, 1 + nonce.Length);
+        ciphertext.CopyTo(wrapped, 1 + nonce.Length + tag.Length);
+        return wrapped;
     }
 }
